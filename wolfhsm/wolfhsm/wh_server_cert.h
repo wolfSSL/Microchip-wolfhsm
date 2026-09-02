@@ -31,6 +31,11 @@ int wh_Server_CertInit(whServerContext* server);
 
 /**
  * @brief Add a trusted certificate to NVM storage
+ *
+ * Server-only flags are stripped from the request. Returns WH_ERROR_ACCESS
+ * if an existing object at this ID may not be modified (e.g. a trusted KEK
+ * or anything marked NONMODIFIABLE).
+ *
  * @param server The server context
  * @param id The NVM ID to store the certificate under
  * @param cert The certificate data buffer
@@ -45,6 +50,10 @@ int wh_Server_CertAddTrusted(whServerContext* server, whNvmId id,
 
 /**
  * @brief Delete a trusted certificate from NVM storage
+ *
+ * Returns WH_ERROR_ACCESS if the object at this ID may not be destroyed
+ * (e.g. a trusted KEK or anything marked NONDESTROYABLE).
+ *
  * @param server The server context
  * @param id The NVM ID of the certificate to delete
  * @return WH_ERROR_OK on success, error code on failure
@@ -85,6 +94,62 @@ int wh_Server_CertVerify(whServerContext* server, const uint8_t* cert,
                          uint32_t cert_len, whNvmId trustedRootNvmId,
                          whCertFlags flags, whNvmFlags cachedKeyFlags,
                          whKeyId* inout_keyId);
+
+/**
+ * @brief Verify a certificate chain against a set of trusted root anchors.
+ *
+ * Loads each available root identified by trustedRootNvmIds into a freshly
+ * allocated cert manager and verifies the supplied chain once. Succeeds if
+ * the chain anchors to any loaded root. Roots whose NVM objects are absent
+ * are skipped silently; non-absent failures to read or load any root are
+ * reported.
+ *
+ * @param[in]     server             Server context.
+ * @param[in]     cert               Candidate certificate chain (DER).
+ * @param[in]     cert_len           Length of cert in bytes.
+ * @param[in]     trustedRootNvmIds  Array of root NVM IDs to load as anchors.
+ *                                   Order is informational only.
+ * @param[in]     numRoots           Number of entries in trustedRootNvmIds.
+ *                                   Must
+ * be 1..WOLFHSM_CFG_CERT_MAX_VERIFY_ROOTS.
+ * @param[in]     flags              See WH_CERT_FLAGS_*.
+ * @param[in]     cachedKeyFlags     NVM flags applied to the cached leaf key
+ *                                   (only used if
+ * WH_CERT_FLAGS_CACHE_LEAF_PUBKEY).
+ * @param[in,out] inout_keyId        Cached leaf key id (only used if
+ *                                   WH_CERT_FLAGS_CACHE_LEAF_PUBKEY).
+ * @return WH_ERROR_OK on chain trust success.
+ *         WH_ERROR_CERT_VERIFY if no loaded anchor matches the chain.
+ *         WH_ERROR_NOTFOUND if every supplied root id is absent from NVM.
+ *         WH_ERROR_BADARGS / other negative codes on argument or environment
+ *         errors.
+ */
+int wh_Server_CertVerifyMultiRoot(whServerContext* server, const uint8_t* cert,
+                                  uint32_t       cert_len,
+                                  const whNvmId* trustedRootNvmIds,
+                                  uint16_t numRoots, whCertFlags flags,
+                                  whNvmFlags cachedKeyFlags,
+                                  whKeyId*   inout_keyId);
+
+#if defined(WOLFHSM_CFG_CERTIFICATE_MANAGER) && !defined(WOLFHSM_CFG_NO_CRYPTO)
+/**
+ * @brief Register a verify callback at runtime.
+ *
+ * Replaces the callback previously set via whServerCertConfig.verifyCb (or by
+ * a prior call to this function). Pass NULL to unregister.
+ *
+ * The callback is applied to the per-request WOLFSSL_CERT_MANAGER created by
+ * wh_Server_CertVerify, so it participates in chain verification the same way
+ * a callback registered with wolfSSL_CertManagerSetVerify would. Verify-cache
+ * hits (when WOLFHSM_CFG_CERTIFICATE_VERIFY_CACHE is enabled) bypass the
+ * callback because they bypass wolfSSL's verify path entirely.
+ *
+ * @param server The server context.
+ * @param cb     The callback to register, or NULL to unregister.
+ * @return WH_ERROR_OK on success, WH_ERROR_BADARGS if server is NULL.
+ */
+int wh_Server_CertSetVerifyCb(whServerContext* server, VerifyCallback cb);
+#endif /* WOLFHSM_CFG_CERTIFICATE_MANAGER && !WOLFHSM_CFG_NO_CRYPTO */
 
 #if defined(WOLFHSM_CFG_CERTIFICATE_MANAGER_ACERT)
 /**

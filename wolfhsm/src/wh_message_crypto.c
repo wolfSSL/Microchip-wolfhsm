@@ -28,6 +28,7 @@ int wh_MessageCrypto_TranslateGenericRequestHeader(
     }
     WH_T32(magic, dest, src, algoType);
     WH_T32(magic, dest, src, algoSubType);
+    WH_T32(magic, dest, src, affinity);
     return 0;
 }
 
@@ -41,6 +42,7 @@ int wh_MessageCrypto_TranslateGenericResponseHeader(
     }
     WH_T32(magic, dest, src, algoType);
     WH_T32(magic, dest, src, rc);
+    WH_T32(magic, dest, src, reserved);
     return 0;
 }
 
@@ -377,6 +379,11 @@ int wh_MessageCrypto_TranslateEcdhRequest(
     WH_T32(magic, dest, src, options);
     WH_T32(magic, dest, src, privateKeyId);
     WH_T32(magic, dest, src, publicKeyId);
+    WH_T32(magic, dest, src, flags);
+    WH_T32(magic, dest, src, keyId);
+    if (src != dest) {
+        memcpy(dest->label, src->label, sizeof(src->label));
+    }
     return 0;
 }
 
@@ -389,6 +396,7 @@ int wh_MessageCrypto_TranslateEcdhResponse(
         return WH_ERROR_BADARGS;
     }
     WH_T32(magic, dest, src, sz);
+    WH_T32(magic, dest, src, keyId);
     return 0;
 }
 
@@ -446,6 +454,31 @@ int wh_MessageCrypto_TranslateEccVerifyResponse(
     return 0;
 }
 
+/* ECC Make Public Request translation */
+int wh_MessageCrypto_TranslateEccMakePubRequest(
+    uint16_t magic, const whMessageCrypto_EccMakePubRequest* src,
+    whMessageCrypto_EccMakePubRequest* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    WH_T32(magic, dest, src, options);
+    WH_T32(magic, dest, src, keyId);
+    return 0;
+}
+
+/* ECC Make Public Response translation */
+int wh_MessageCrypto_TranslateEccMakePubResponse(
+    uint16_t magic, const whMessageCrypto_EccMakePubResponse* src,
+    whMessageCrypto_EccMakePubResponse* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    WH_T32(magic, dest, src, pubSz);
+    return 0;
+}
+
 /* ECC Check Request translation */
 int wh_MessageCrypto_TranslateEccCheckRequest(
     uint16_t magic, const whMessageCrypto_EccCheckRequest* src,
@@ -454,8 +487,10 @@ int wh_MessageCrypto_TranslateEccCheckRequest(
     if ((src == NULL) || (dest == NULL)) {
         return WH_ERROR_BADARGS;
     }
+    WH_T32(magic, dest, src, options);
     WH_T32(magic, dest, src, keyId);
     WH_T32(magic, dest, src, curveId);
+    WH_T32(magic, dest, src, pubSz);
     return 0;
 }
 
@@ -514,6 +549,11 @@ int wh_MessageCrypto_TranslateCurve25519Request(
     WH_T32(magic, dest, src, privateKeyId);
     WH_T32(magic, dest, src, publicKeyId);
     WH_T32(magic, dest, src, endian);
+    WH_T32(magic, dest, src, flags);
+    WH_T32(magic, dest, src, keyId);
+    if (src != dest) {
+        memcpy(dest->label, src->label, sizeof(src->label));
+    }
     return 0;
 }
 
@@ -526,6 +566,7 @@ int wh_MessageCrypto_TranslateCurve25519Response(
         return WH_ERROR_BADARGS;
     }
     WH_T32(magic, dest, src, sz);
+    WH_T32(magic, dest, src, keyId);
     return 0;
 }
 
@@ -616,7 +657,9 @@ int wh_MessageCrypto_TranslateEd25519VerifyResponse(
     return 0;
 }
 
-/* SHA256 Request translation */
+/* SHA256 Request translation. Only the fixed-size header is translated; any
+ * trailing variable-length input bytes (uint8_t in[inSz]) are raw bytes that
+ * do not need endian translation. */
 int wh_MessageCrypto_TranslateSha256Request(
     uint16_t magic, const whMessageCrypto_Sha256Request* src,
     whMessageCrypto_Sha256Request* dest)
@@ -632,16 +675,14 @@ int wh_MessageCrypto_TranslateSha256Request(
                sizeof(src->resumeState.hash));
     }
     WH_T32(magic, dest, src, isLastBlock);
-    WH_T32(magic, dest, src, lastBlockLen);
-    /* Input block is just a byte array, no translation needed */
-    if (src != dest) {
-        memcpy(dest->inBlock, src->inBlock, sizeof(src->inBlock));
-    }
+    WH_T32(magic, dest, src, inSz);
     return 0;
 }
 
 #if defined(WOLFSSL_SHA512) || defined(WOLFSSL_SHA384)
-/* SHA512 Request translation */
+/* SHA512 Request translation. Only the fixed-size header is translated; any
+ * trailing variable-length input bytes (uint8_t in[inSz]) are raw bytes that
+ * do not need endian translation. */
 int wh_MessageCrypto_TranslateSha512Request(
     uint16_t magic, const whMessageCrypto_Sha512Request* src,
     whMessageCrypto_Sha512Request* dest)
@@ -658,11 +699,7 @@ int wh_MessageCrypto_TranslateSha512Request(
                sizeof(src->resumeState.hash));
     }
     WH_T32(magic, dest, src, isLastBlock);
-    WH_T32(magic, dest, src, lastBlockLen);
-    /* Input block is just a byte array, no translation needed */
-    if (src != dest) {
-        memcpy(dest->inBlock, src->inBlock, sizeof(src->inBlock));
-    }
+    WH_T32(magic, dest, src, inSz);
     return 0;
 }
 #endif /* WOLFSSL_SHA512 || WOLFSSL_SHA384 */
@@ -679,6 +716,59 @@ int wh_MessageCrypto_TranslateSha2Response(
     WH_T32(magic, dest, src, loLen);
     WH_T32(magic, dest, src, hashType);
     /* Hash value is just a byte array, no translation needed */
+    if (src != dest) {
+        memcpy(dest->hash, src->hash, sizeof(src->hash));
+    }
+    return 0;
+}
+
+/* SHA3 state translation - shared across all SHA3 variants and across the
+ * non-DMA and DMA wire formats. */
+int wh_MessageCrypto_TranslateSha3State(uint16_t                         magic,
+                                        const whMessageCrypto_Sha3State* src,
+                                        whMessageCrypto_Sha3State*       dest)
+{
+    int k;
+
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    for (k = 0; k < 25; k++) {
+        WH_T64(magic, dest, src, s[k]);
+    }
+    return 0;
+}
+
+/* SHA3 Request translation. Trailing input bytes are raw and need no
+ * translation. */
+int wh_MessageCrypto_TranslateSha3Request(
+    uint16_t magic, const whMessageCrypto_Sha3Request* src,
+    whMessageCrypto_Sha3Request* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    WH_T32(magic, dest, src, isLastBlock);
+    WH_T32(magic, dest, src, inSz);
+    return wh_MessageCrypto_TranslateSha3State(magic, &src->resumeState,
+                                               &dest->resumeState);
+}
+
+/* SHA3 Response translation */
+int wh_MessageCrypto_TranslateSha3Response(
+    uint16_t magic, const whMessageCrypto_Sha3Response* src,
+    whMessageCrypto_Sha3Response* dest)
+{
+    int ret;
+
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    ret = wh_MessageCrypto_TranslateSha3State(magic, &src->resumeState,
+                                              &dest->resumeState);
+    if (ret != 0) {
+        return ret;
+    }
     if (src != dest) {
         memcpy(dest->hash, src->hash, sizeof(src->hash));
     }
@@ -777,6 +867,8 @@ int wh_MessageCrypto_TranslateMlDsaSignRequest(
     WH_T32(magic, dest, src, level);
     WH_T32(magic, dest, src, keyId);
     WH_T32(magic, dest, src, sz);
+    WH_T32(magic, dest, src, contextSz);
+    WH_T32(magic, dest, src, preHashType);
     return 0;
 }
 
@@ -805,6 +897,8 @@ int wh_MessageCrypto_TranslateMlDsaVerifyRequest(
     WH_T32(magic, dest, src, keyId);
     WH_T32(magic, dest, src, sigSz);
     WH_T32(magic, dest, src, hashSz);
+    WH_T32(magic, dest, src, contextSz);
+    WH_T32(magic, dest, src, preHashType);
     return 0;
 }
 
@@ -817,6 +911,91 @@ int wh_MessageCrypto_TranslateMlDsaVerifyResponse(
         return WH_ERROR_BADARGS;
     }
     WH_T32(magic, dest, src, res);
+    return 0;
+}
+
+/* ML-KEM Key Generation Request translation */
+int wh_MessageCrypto_TranslateMlKemKeyGenRequest(
+    uint16_t magic, const whMessageCrypto_MlKemKeyGenRequest* src,
+    whMessageCrypto_MlKemKeyGenRequest* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    WH_T32(magic, dest, src, level);
+    WH_T32(magic, dest, src, keyId);
+    WH_T32(magic, dest, src, flags);
+    WH_T32(magic, dest, src, access);
+    if (src != dest) {
+        memcpy(dest->label, src->label, sizeof(src->label));
+    }
+    return 0;
+}
+
+/* ML-KEM Key Generation Response translation */
+int wh_MessageCrypto_TranslateMlKemKeyGenResponse(
+    uint16_t magic, const whMessageCrypto_MlKemKeyGenResponse* src,
+    whMessageCrypto_MlKemKeyGenResponse* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    WH_T32(magic, dest, src, keyId);
+    WH_T32(magic, dest, src, len);
+    return 0;
+}
+
+/* ML-KEM Encapsulation Request translation */
+int wh_MessageCrypto_TranslateMlKemEncapsRequest(
+    uint16_t magic, const whMessageCrypto_MlKemEncapsRequest* src,
+    whMessageCrypto_MlKemEncapsRequest* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    WH_T32(magic, dest, src, options);
+    WH_T32(magic, dest, src, level);
+    WH_T32(magic, dest, src, keyId);
+    return 0;
+}
+
+/* ML-KEM Encapsulation Response translation */
+int wh_MessageCrypto_TranslateMlKemEncapsResponse(
+    uint16_t magic, const whMessageCrypto_MlKemEncapsResponse* src,
+    whMessageCrypto_MlKemEncapsResponse* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    WH_T32(magic, dest, src, ctSz);
+    WH_T32(magic, dest, src, ssSz);
+    return 0;
+}
+
+/* ML-KEM Decapsulation Request translation */
+int wh_MessageCrypto_TranslateMlKemDecapsRequest(
+    uint16_t magic, const whMessageCrypto_MlKemDecapsRequest* src,
+    whMessageCrypto_MlKemDecapsRequest* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    WH_T32(magic, dest, src, options);
+    WH_T32(magic, dest, src, level);
+    WH_T32(magic, dest, src, keyId);
+    WH_T32(magic, dest, src, ctSz);
+    return 0;
+}
+
+/* ML-KEM Decapsulation Response translation */
+int wh_MessageCrypto_TranslateMlKemDecapsResponse(
+    uint16_t magic, const whMessageCrypto_MlKemDecapsResponse* src,
+    whMessageCrypto_MlKemDecapsResponse* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    WH_T32(magic, dest, src, ssSz);
     return 0;
 }
 
@@ -850,10 +1029,10 @@ static int wh_MessageCrypto_TranslateDmaAddrStatus(
                                                &dest->badAddr);
 }
 
-/* SHA224 DMA Request translation */
-int wh_MessageCrypto_TranslateSha2DmaRequest(
-    uint16_t magic, const whMessageCrypto_Sha2DmaRequest* src,
-    whMessageCrypto_Sha2DmaRequest* dest)
+/* SHA256/SHA224 DMA Request translation */
+int wh_MessageCrypto_TranslateSha256DmaRequest(
+    uint16_t magic, const whMessageCrypto_Sha256DmaRequest* src,
+    whMessageCrypto_Sha256DmaRequest* dest)
 {
     int ret;
 
@@ -861,23 +1040,50 @@ int wh_MessageCrypto_TranslateSha2DmaRequest(
         return WH_ERROR_BADARGS;
     }
 
-    WH_T64(magic, dest, src, finalize);
+    WH_T32(magic, dest, src, resumeState.hiLen);
+    WH_T32(magic, dest, src, resumeState.loLen);
+    if (src != dest) {
+        memcpy(dest->resumeState.hash, src->resumeState.hash,
+               sizeof(src->resumeState.hash));
+    }
 
     ret = wh_MessageCrypto_TranslateDmaBuffer(magic, &src->input, &dest->input);
     if (ret != 0) {
         return ret;
     }
 
-    ret = wh_MessageCrypto_TranslateDmaBuffer(magic, &src->state, &dest->state);
+    WH_T32(magic, dest, src, isLastBlock);
+    WH_T32(magic, dest, src, inSz);
+
+    return 0;
+}
+
+/* SHA512/SHA384 DMA Request translation */
+int wh_MessageCrypto_TranslateSha512DmaRequest(
+    uint16_t magic, const whMessageCrypto_Sha512DmaRequest* src,
+    whMessageCrypto_Sha512DmaRequest* dest)
+{
+    int ret;
+
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    WH_T32(magic, dest, src, resumeState.hiLen);
+    WH_T32(magic, dest, src, resumeState.loLen);
+    if (src != dest) {
+        memcpy(dest->resumeState.hash, src->resumeState.hash,
+               sizeof(src->resumeState.hash));
+    }
+    WH_T32(magic, dest, src, resumeState.hashType);
+
+    ret = wh_MessageCrypto_TranslateDmaBuffer(magic, &src->input, &dest->input);
     if (ret != 0) {
         return ret;
     }
 
-    ret =
-        wh_MessageCrypto_TranslateDmaBuffer(magic, &src->output, &dest->output);
-    if (ret != 0) {
-        return ret;
-    }
+    WH_T32(magic, dest, src, isLastBlock);
+    WH_T32(magic, dest, src, inSz);
 
     return 0;
 }
@@ -889,6 +1095,56 @@ int wh_MessageCrypto_TranslateSha2DmaResponse(
 {
     if ((src == NULL) || (dest == NULL)) {
         return WH_ERROR_BADARGS;
+    }
+
+    WH_T32(magic, dest, src, hiLen);
+    WH_T32(magic, dest, src, loLen);
+    if (src != dest) {
+        memcpy(dest->hash, src->hash, sizeof(src->hash));
+    }
+    WH_T32(magic, dest, src, hashType);
+
+    return wh_MessageCrypto_TranslateDmaAddrStatus(magic, &src->dmaAddrStatus,
+                                                   &dest->dmaAddrStatus);
+}
+
+/* SHA3 DMA Request translation */
+int wh_MessageCrypto_TranslateSha3DmaRequest(
+    uint16_t magic, const whMessageCrypto_Sha3DmaRequest* src,
+    whMessageCrypto_Sha3DmaRequest* dest)
+{
+    int ret;
+
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    ret = wh_MessageCrypto_TranslateDmaBuffer(magic, &src->input, &dest->input);
+    if (ret != 0) {
+        return ret;
+    }
+    WH_T32(magic, dest, src, isLastBlock);
+    WH_T32(magic, dest, src, inSz);
+    return wh_MessageCrypto_TranslateSha3State(magic, &src->resumeState,
+                                               &dest->resumeState);
+}
+
+/* SHA3 DMA Response translation */
+int wh_MessageCrypto_TranslateSha3DmaResponse(
+    uint16_t magic, const whMessageCrypto_Sha3DmaResponse* src,
+    whMessageCrypto_Sha3DmaResponse* dest)
+{
+    int ret;
+
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    ret = wh_MessageCrypto_TranslateSha3State(magic, &src->resumeState,
+                                              &dest->resumeState);
+    if (ret != 0) {
+        return ret;
+    }
+    if (src != dest) {
+        memcpy(dest->hash, src->hash, sizeof(src->hash));
     }
     return wh_MessageCrypto_TranslateDmaAddrStatus(magic, &src->dmaAddrStatus,
                                                    &dest->dmaAddrStatus);
@@ -912,6 +1168,7 @@ int wh_MessageCrypto_TranslateCmacAesDmaRequest(
 
     WH_T32(magic, dest, src, outSz);
     WH_T32(magic, dest, src, keySz);
+    WH_T32(magic, dest, src, inlineInSz);
     WH_T16(magic, dest, src, keyId);
 
     ret = wh_MessageCrypto_TranslateCmacAesState(magic, &src->resumeState,
@@ -1019,6 +1276,8 @@ int wh_MessageCrypto_TranslateMlDsaSignDmaRequest(
     WH_T32(magic, dest, src, options);
     WH_T32(magic, dest, src, level);
     WH_T32(magic, dest, src, keyId);
+    WH_T32(magic, dest, src, contextSz);
+    WH_T32(magic, dest, src, preHashType);
 
     return 0;
 }
@@ -1068,6 +1327,8 @@ int wh_MessageCrypto_TranslateMlDsaVerifyDmaRequest(
     WH_T32(magic, dest, src, options);
     WH_T32(magic, dest, src, level);
     WH_T32(magic, dest, src, keyId);
+    WH_T32(magic, dest, src, contextSz);
+    WH_T32(magic, dest, src, preHashType);
 
     return 0;
 }
@@ -1090,6 +1351,322 @@ int wh_MessageCrypto_TranslateMlDsaVerifyDmaResponse(
     }
 
     WH_T32(magic, dest, src, verifyResult);
+    return 0;
+}
+
+/* ML-KEM DMA Key Generation Request translation */
+int wh_MessageCrypto_TranslateMlKemKeyGenDmaRequest(
+    uint16_t magic, const whMessageCrypto_MlKemKeyGenDmaRequest* src,
+    whMessageCrypto_MlKemKeyGenDmaRequest* dest)
+{
+    int ret;
+
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    ret = wh_MessageCrypto_TranslateDmaBuffer(magic, &src->key, &dest->key);
+    if (ret != 0) {
+        return ret;
+    }
+
+    WH_T32(magic, dest, src, level);
+    WH_T32(magic, dest, src, flags);
+    WH_T32(magic, dest, src, keyId);
+    WH_T32(magic, dest, src, access);
+    WH_T32(magic, dest, src, labelSize);
+    if (src != dest) {
+        memcpy(dest->label, src->label, sizeof(src->label));
+    }
+
+    return 0;
+}
+
+/* ML-KEM DMA Key Generation Response translation */
+int wh_MessageCrypto_TranslateMlKemKeyGenDmaResponse(
+    uint16_t magic, const whMessageCrypto_MlKemKeyGenDmaResponse* src,
+    whMessageCrypto_MlKemKeyGenDmaResponse* dest)
+{
+    int ret;
+
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    ret = wh_MessageCrypto_TranslateDmaAddrStatus(magic, &src->dmaAddrStatus,
+                                                  &dest->dmaAddrStatus);
+    if (ret != 0) {
+        return ret;
+    }
+
+    WH_T32(magic, dest, src, keyId);
+    WH_T32(magic, dest, src, keySize);
+    return 0;
+}
+
+/* ML-KEM DMA Encapsulation Request translation */
+int wh_MessageCrypto_TranslateMlKemEncapsDmaRequest(
+    uint16_t magic, const whMessageCrypto_MlKemEncapsDmaRequest* src,
+    whMessageCrypto_MlKemEncapsDmaRequest* dest)
+{
+    int ret;
+
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    ret = wh_MessageCrypto_TranslateDmaBuffer(magic, &src->ct, &dest->ct);
+    if (ret != 0) {
+        return ret;
+    }
+
+    WH_T32(magic, dest, src, options);
+    WH_T32(magic, dest, src, level);
+    WH_T32(magic, dest, src, keyId);
+    return 0;
+}
+
+/* ML-KEM DMA Encapsulation Response translation */
+int wh_MessageCrypto_TranslateMlKemEncapsDmaResponse(
+    uint16_t magic, const whMessageCrypto_MlKemEncapsDmaResponse* src,
+    whMessageCrypto_MlKemEncapsDmaResponse* dest)
+{
+    int ret;
+
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    ret = wh_MessageCrypto_TranslateDmaAddrStatus(magic, &src->dmaAddrStatus,
+                                                  &dest->dmaAddrStatus);
+    if (ret != 0) {
+        return ret;
+    }
+
+    WH_T32(magic, dest, src, ctLen);
+    WH_T32(magic, dest, src, ssLen);
+    return 0;
+}
+
+/* ML-KEM DMA Decapsulation Request translation */
+int wh_MessageCrypto_TranslateMlKemDecapsDmaRequest(
+    uint16_t magic, const whMessageCrypto_MlKemDecapsDmaRequest* src,
+    whMessageCrypto_MlKemDecapsDmaRequest* dest)
+{
+    int ret;
+
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    ret = wh_MessageCrypto_TranslateDmaBuffer(magic, &src->ct, &dest->ct);
+    if (ret != 0) {
+        return ret;
+    }
+
+    WH_T32(magic, dest, src, options);
+    WH_T32(magic, dest, src, level);
+    WH_T32(magic, dest, src, keyId);
+    return 0;
+}
+
+/* ML-KEM DMA Decapsulation Response translation */
+int wh_MessageCrypto_TranslateMlKemDecapsDmaResponse(
+    uint16_t magic, const whMessageCrypto_MlKemDecapsDmaResponse* src,
+    whMessageCrypto_MlKemDecapsDmaResponse* dest)
+{
+    int ret;
+
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    ret = wh_MessageCrypto_TranslateDmaAddrStatus(magic, &src->dmaAddrStatus,
+                                                  &dest->dmaAddrStatus);
+    if (ret != 0) {
+        return ret;
+    }
+
+    WH_T32(magic, dest, src, ssLen);
+    return 0;
+}
+
+/* Stateful sig DMA Key Generation Request translation */
+int wh_MessageCrypto_TranslatePqcStatefulSigKeyGenDmaRequest(
+    uint16_t magic,
+    const whMessageCrypto_PqcStatefulSigKeyGenDmaRequest* src,
+    whMessageCrypto_PqcStatefulSigKeyGenDmaRequest* dest)
+{
+    int ret;
+
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    ret = wh_MessageCrypto_TranslateDmaBuffer(magic, &src->pub, &dest->pub);
+    if (ret != 0) {
+        return ret;
+    }
+
+    WH_T32(magic, dest, src, flags);
+    WH_T32(magic, dest, src, keyId);
+    WH_T32(magic, dest, src, access);
+    WH_T32(magic, dest, src, labelSize);
+    WH_T32(magic, dest, src, lmsLevels);
+    WH_T32(magic, dest, src, lmsHeight);
+    WH_T32(magic, dest, src, lmsWinternitz);
+    if (src != dest) {
+        memcpy(dest->label, src->label, sizeof(src->label));
+        memcpy(dest->xmssParamStr, src->xmssParamStr,
+               sizeof(src->xmssParamStr));
+    }
+    return 0;
+}
+
+/* Stateful sig DMA Key Generation Response translation */
+int wh_MessageCrypto_TranslatePqcStatefulSigKeyGenDmaResponse(
+    uint16_t magic,
+    const whMessageCrypto_PqcStatefulSigKeyGenDmaResponse* src,
+    whMessageCrypto_PqcStatefulSigKeyGenDmaResponse* dest)
+{
+    int ret;
+
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    ret = wh_MessageCrypto_TranslateDmaAddrStatus(magic, &src->dmaAddrStatus,
+                                                  &dest->dmaAddrStatus);
+    if (ret != 0) {
+        return ret;
+    }
+
+    WH_T32(magic, dest, src, keyId);
+    WH_T32(magic, dest, src, pubSize);
+    return 0;
+}
+
+/* Stateful sig DMA Sign Request translation */
+int wh_MessageCrypto_TranslatePqcStatefulSigSignDmaRequest(
+    uint16_t magic,
+    const whMessageCrypto_PqcStatefulSigSignDmaRequest* src,
+    whMessageCrypto_PqcStatefulSigSignDmaRequest* dest)
+{
+    int ret;
+
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    ret = wh_MessageCrypto_TranslateDmaBuffer(magic, &src->msg, &dest->msg);
+    if (ret != 0) {
+        return ret;
+    }
+    ret = wh_MessageCrypto_TranslateDmaBuffer(magic, &src->sig, &dest->sig);
+    if (ret != 0) {
+        return ret;
+    }
+
+    WH_T32(magic, dest, src, options);
+    WH_T32(magic, dest, src, keyId);
+    return 0;
+}
+
+/* Stateful sig DMA Sign Response translation */
+int wh_MessageCrypto_TranslatePqcStatefulSigSignDmaResponse(
+    uint16_t magic,
+    const whMessageCrypto_PqcStatefulSigSignDmaResponse* src,
+    whMessageCrypto_PqcStatefulSigSignDmaResponse* dest)
+{
+    int ret;
+
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    ret = wh_MessageCrypto_TranslateDmaAddrStatus(magic, &src->dmaAddrStatus,
+                                                  &dest->dmaAddrStatus);
+    if (ret != 0) {
+        return ret;
+    }
+
+    WH_T32(magic, dest, src, sigLen);
+    return 0;
+}
+
+/* Stateful sig DMA Verify Request translation */
+int wh_MessageCrypto_TranslatePqcStatefulSigVerifyDmaRequest(
+    uint16_t magic,
+    const whMessageCrypto_PqcStatefulSigVerifyDmaRequest* src,
+    whMessageCrypto_PqcStatefulSigVerifyDmaRequest* dest)
+{
+    int ret;
+
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    ret = wh_MessageCrypto_TranslateDmaBuffer(magic, &src->sig, &dest->sig);
+    if (ret != 0) {
+        return ret;
+    }
+    ret = wh_MessageCrypto_TranslateDmaBuffer(magic, &src->msg, &dest->msg);
+    if (ret != 0) {
+        return ret;
+    }
+
+    WH_T32(magic, dest, src, options);
+    WH_T32(magic, dest, src, keyId);
+    return 0;
+}
+
+/* Stateful sig DMA Verify Response translation */
+int wh_MessageCrypto_TranslatePqcStatefulSigVerifyDmaResponse(
+    uint16_t magic,
+    const whMessageCrypto_PqcStatefulSigVerifyDmaResponse* src,
+    whMessageCrypto_PqcStatefulSigVerifyDmaResponse* dest)
+{
+    int ret;
+
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    ret = wh_MessageCrypto_TranslateDmaAddrStatus(magic, &src->dmaAddrStatus,
+                                                  &dest->dmaAddrStatus);
+    if (ret != 0) {
+        return ret;
+    }
+
+    WH_T32(magic, dest, src, res);
+    return 0;
+}
+
+/* Stateful sig DMA Signatures-Left Request translation */
+int wh_MessageCrypto_TranslatePqcStatefulSigSigsLeftDmaRequest(
+    uint16_t magic,
+    const whMessageCrypto_PqcStatefulSigSigsLeftDmaRequest* src,
+    whMessageCrypto_PqcStatefulSigSigsLeftDmaRequest* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    WH_T32(magic, dest, src, keyId);
+    return 0;
+}
+
+/* Stateful sig DMA Signatures-Left Response translation */
+int wh_MessageCrypto_TranslatePqcStatefulSigSigsLeftDmaResponse(
+    uint16_t magic,
+    const whMessageCrypto_PqcStatefulSigSigsLeftDmaResponse* src,
+    whMessageCrypto_PqcStatefulSigSigsLeftDmaResponse* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    WH_T32(magic, dest, src, sigsLeft);
     return 0;
 }
 
@@ -1203,81 +1780,154 @@ int wh_MessageCrypto_TranslateEd25519VerifyDmaResponse(
     return 0;
 }
 
-/* AES DMA Request translation */
-int wh_MessageCrypto_TranslateAesDmaRequest(
-    uint16_t magic, const whMessageCrypto_AesDmaRequest* src,
-    whMessageCrypto_AesDmaRequest* dest)
+/* AES-ECB DMA translation functions */
+int wh_MessageCrypto_TranslateAesEcbDmaRequest(
+    uint16_t magic, const whMessageCrypto_AesEcbDmaRequest* src,
+    whMessageCrypto_AesEcbDmaRequest* dest)
 {
-    int ret;
-
     if ((src == NULL) || (dest == NULL)) {
         return WH_ERROR_BADARGS;
     }
 
     WH_T32(magic, dest, src, enc);
-    WH_T32(magic, dest, src, type);
-    WH_T32(magic, dest, src, finalize);
     WH_T32(magic, dest, src, keyId);
+    WH_T32(magic, dest, src, keySz);
 
-    ret = wh_MessageCrypto_TranslateDmaBuffer(magic, &src->state, &dest->state);
-    if (ret != 0) {
-        return ret;
-    }
+    (void)wh_MessageCrypto_TranslateDmaBuffer(magic, &src->input, &dest->input);
+    (void)wh_MessageCrypto_TranslateDmaBuffer(magic, &src->output,
+                                              &dest->output);
 
-    ret = wh_MessageCrypto_TranslateDmaBuffer(magic, &src->key, &dest->key);
-    if (ret != 0) {
-        return ret;
-    }
-
-    ret = wh_MessageCrypto_TranslateDmaBuffer(magic, &src->input, &dest->input);
-    if (ret != 0) {
-        return ret;
-    }
-
-    ret =
-        wh_MessageCrypto_TranslateDmaBuffer(magic, &src->output, &dest->output);
-    if (ret != 0) {
-        return ret;
-    }
-
-    ret = wh_MessageCrypto_TranslateDmaBuffer(magic, &src->authTag,
-                                              &dest->authTag);
-    if (ret != 0) {
-        return ret;
-    }
-
-    ret = wh_MessageCrypto_TranslateDmaBuffer(magic, &src->iv, &dest->iv);
-    if (ret != 0) {
-        return ret;
-    }
-
-    ret = wh_MessageCrypto_TranslateDmaBuffer(magic, &src->aad, &dest->aad);
-    if (ret != 0) {
-        return ret;
-    }
-
-    return 0;
+    return WH_ERROR_OK;
 }
 
-/* AES DMA Response translation */
-int wh_MessageCrypto_TranslateAesDmaResponse(
-    uint16_t magic, const whMessageCrypto_AesDmaResponse* src,
-    whMessageCrypto_AesDmaResponse* dest)
+int wh_MessageCrypto_TranslateAesEcbDmaResponse(
+    uint16_t magic, const whMessageCrypto_AesEcbDmaResponse* src,
+    whMessageCrypto_AesEcbDmaResponse* dest)
 {
-    int ret;
-
     if ((src == NULL) || (dest == NULL)) {
         return WH_ERROR_BADARGS;
     }
 
-    ret = wh_MessageCrypto_TranslateDmaAddrStatus(magic, &src->dmaAddrStatus,
+    (void)wh_MessageCrypto_TranslateDmaAddrStatus(magic, &src->dmaAddrStatus,
                                                   &dest->dmaAddrStatus);
-    if (ret != 0) {
-        return ret;
-    }
 
     WH_T32(magic, dest, src, outSz);
-    return 0;
+
+    return WH_ERROR_OK;
+}
+
+/* AES-CBC DMA translation functions */
+int wh_MessageCrypto_TranslateAesCbcDmaRequest(
+    uint16_t magic, const whMessageCrypto_AesCbcDmaRequest* src,
+    whMessageCrypto_AesCbcDmaRequest* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    WH_T32(magic, dest, src, enc);
+    WH_T32(magic, dest, src, keyId);
+    WH_T32(magic, dest, src, keySz);
+
+    (void)wh_MessageCrypto_TranslateDmaBuffer(magic, &src->input, &dest->input);
+    (void)wh_MessageCrypto_TranslateDmaBuffer(magic, &src->output,
+                                              &dest->output);
+
+    return WH_ERROR_OK;
+}
+
+int wh_MessageCrypto_TranslateAesCbcDmaResponse(
+    uint16_t magic, const whMessageCrypto_AesCbcDmaResponse* src,
+    whMessageCrypto_AesCbcDmaResponse* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    (void)wh_MessageCrypto_TranslateDmaAddrStatus(magic, &src->dmaAddrStatus,
+                                                  &dest->dmaAddrStatus);
+    WH_T32(magic, dest, src, outSz);
+
+    return WH_ERROR_OK;
+}
+
+/* AES-CTR DMA Request translation */
+int wh_MessageCrypto_TranslateAesCtrDmaRequest(
+    uint16_t magic, const whMessageCrypto_AesCtrDmaRequest* src,
+    whMessageCrypto_AesCtrDmaRequest* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    WH_T32(magic, dest, src, enc);
+    WH_T32(magic, dest, src, left);
+    WH_T32(magic, dest, src, keyId);
+    WH_T32(magic, dest, src, keySz);
+
+    (void)wh_MessageCrypto_TranslateDmaBuffer(magic, &src->input, &dest->input);
+    (void)wh_MessageCrypto_TranslateDmaBuffer(magic, &src->output,
+                                              &dest->output);
+
+    return WH_ERROR_OK;
+}
+
+/* AES-CTR DMA Response translation */
+int wh_MessageCrypto_TranslateAesCtrDmaResponse(
+    uint16_t magic, const whMessageCrypto_AesCtrDmaResponse* src,
+    whMessageCrypto_AesCtrDmaResponse* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    (void)wh_MessageCrypto_TranslateDmaAddrStatus(magic, &src->dmaAddrStatus,
+                                                  &dest->dmaAddrStatus);
+
+    WH_T32(magic, dest, src, outSz);
+    WH_T32(magic, dest, src, left);
+
+    return WH_ERROR_OK;
+}
+
+/* AES-GCM DMA Request translation */
+int wh_MessageCrypto_TranslateAesGcmDmaRequest(
+    uint16_t magic, const whMessageCrypto_AesGcmDmaRequest* src,
+    whMessageCrypto_AesGcmDmaRequest* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    WH_T32(magic, dest, src, enc);
+    WH_T32(magic, dest, src, keyId);
+    WH_T32(magic, dest, src, keySz);
+    WH_T32(magic, dest, src, ivSz);
+    WH_T32(magic, dest, src, authTagSz);
+
+    (void)wh_MessageCrypto_TranslateDmaBuffer(magic, &src->input, &dest->input);
+    (void)wh_MessageCrypto_TranslateDmaBuffer(magic, &src->output, &dest->output);
+    (void)wh_MessageCrypto_TranslateDmaBuffer(magic, &src->aad, &dest->aad);
+
+    return WH_ERROR_OK;
+}
+
+/* AES-GCM DMA Response translation */
+int wh_MessageCrypto_TranslateAesGcmDmaResponse(
+    uint16_t magic, const whMessageCrypto_AesGcmDmaResponse* src,
+    whMessageCrypto_AesGcmDmaResponse* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    (void)wh_MessageCrypto_TranslateDmaAddrStatus(magic, &src->dmaAddrStatus,
+                                                  &dest->dmaAddrStatus);
+
+    WH_T32(magic, dest, src, outSz);
+    WH_T32(magic, dest, src, authTagSz);
+
+    return WH_ERROR_OK;
 }
 
 /* RNG DMA Request translation */

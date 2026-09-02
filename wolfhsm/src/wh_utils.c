@@ -33,22 +33,22 @@ uint16_t wh_Utils_Swap16(uint16_t val)
 
 uint32_t wh_Utils_Swap32(uint32_t val)
 {
-    return  ((val & 0xFF000000ul) >> 24) |
-            ((val & 0x00FF0000ul) >> 8) |
-            ((val & 0x0000FF00ul) << 8) |
-            ((val & 0x000000FFul) << 24);
+    return  ((val & 0xFF000000UL) >> 24) |
+            ((val & 0x00FF0000UL) >> 8) |
+            ((val & 0x0000FF00UL) << 8) |
+            ((val & 0x000000FFUL) << 24);
 }
 
 uint64_t wh_Utils_Swap64(uint64_t val)
 {
-    return  ((val & 0xFF00000000000000ull) >> 56) |
-            ((val & 0xFF000000000000ull) >> 40) |
-            ((val & 0xFF0000000000ull) >> 24) |
-            ((val & 0xFF00000000ull) >> 8)|
-            ((val & 0xFF000000ull) << 8) |
-            ((val & 0xFF0000ull) << 24 ) |
-            ((val & 0xFF00ull) << 40) |
-            ((val & 0xFFull) << 56);
+    return  ((val & 0xFF00000000000000ULL) >> 56) |
+            ((val & 0xFF000000000000ULL) >> 40) |
+            ((val & 0xFF0000000000ULL) >> 24) |
+            ((val & 0xFF00000000ULL) >> 8)|
+            ((val & 0xFF000000ULL) << 8) |
+            ((val & 0xFF0000ULL) << 24 ) |
+            ((val & 0xFF00ULL) << 40) |
+            ((val & 0xFFULL) << 56);
 }
 
 static int isLittleEndian(void) {
@@ -70,16 +70,72 @@ uint32_t wh_Utils_ntohl(uint32_t networklong) {
     return wh_Utils_htonl(networklong);
 }
 
+/** CRC16 functions */
+uint16_t wh_Utils_Crc16(uint16_t crc, const void* data, size_t len)
+{
+    const uint8_t* p = (const uint8_t*)data;
+    size_t         i;
+    int            bit;
+
+    if (p == NULL) {
+        return crc;
+    }
+
+    for (i = 0; i < len; i++) {
+        crc = (uint16_t)(crc ^ ((uint16_t)p[i] << 8));
+        for (bit = 0; bit < 8; bit++) {
+            if ((crc & 0x8000U) != 0U) {
+                crc = (uint16_t)((uint16_t)(crc << 1) ^ 0x1021U);
+            }
+            else {
+                crc = (uint16_t)(crc << 1);
+            }
+        }
+    }
+    return crc;
+}
 
 
 int wh_Utils_memeqzero(uint8_t* buffer, uint32_t size)
 {
-    while (size > 1) {
+    while (size > 0) {
         size--;
         if (buffer[size] != 0)
             return 0;
     }
     return 1;
+}
+
+/* Secure zeroization that resists compiler optimization.
+ * Uses volatile to prevent the compiler from optimizing away the writes. */
+void wh_Utils_ForceZero(void* mem, uint32_t size)
+{
+    volatile uint8_t* p;
+
+    if (mem == NULL || size == 0) {
+        return;
+    }
+
+    p = (volatile uint8_t*)mem;
+    while (size > 0) {
+        *p = 0;
+        p++;
+        size--;
+    }
+}
+
+/** Constant time compare of two buffers to mitigate side channel leaks
+ * returns 0 on success where buffer a is equal to buffer b for length bytes */
+int wh_Utils_ConstantCompare(const uint8_t* a, const uint8_t* b, size_t length)
+{
+    size_t i;
+    size_t ret = 0;
+
+    for (i = 0; i < length; i++) {
+        ret |= a[i] ^ b[i];
+    }
+
+    return (int)ret;
 }
 
 /** Cache helper functions */

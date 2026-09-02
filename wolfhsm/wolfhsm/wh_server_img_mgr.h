@@ -25,6 +25,30 @@
 #include "wolfhsm/wh_common.h"
 #include "wolfhsm/wh_server.h"
 
+/* wolfBoot header constants */
+#define WH_IMG_MGR_WOLFBOOT_MAGIC 0x464C4F57 /* "WOLF" LE */
+#define WH_IMG_MGR_WOLFBOOT_HDR_OFFSET 8
+
+/* wolfBoot TLV types */
+#define WH_IMG_MGR_WOLFBOOT_HDR_SHA256 0x03
+#define WH_IMG_MGR_WOLFBOOT_HDR_IMG_TYPE 0x04
+#define WH_IMG_MGR_WOLFBOOT_HDR_PUBKEY 0x10
+#define WH_IMG_MGR_WOLFBOOT_HDR_SIGNATURE 0x20
+#define WH_IMG_MGR_WOLFBOOT_HDR_CERT_CHAIN 0x23
+#define WH_IMG_MGR_WOLFBOOT_HDR_PADDING 0xFF
+
+/* wolfBoot auth key types (from high byte of img_type) */
+#define WH_IMG_MGR_WOLFBOOT_AUTH_RSA4096 0x04
+#define WH_IMG_MGR_WOLFBOOT_HDR_IMG_TYPE_AUTH_MASK 0xFF00
+
+/* Image type enum controlling how the framework loads keys/signatures */
+typedef enum {
+    WH_IMG_MGR_IMG_TYPE_RAW = 0,       /* Key from keystore, sig from NVM */
+    WH_IMG_MGR_IMG_TYPE_WOLFBOOT,      /* Key from keystore, sig from header */
+    WH_IMG_MGR_IMG_TYPE_WOLFBOOT_CERT, /* Root CA from NVM, cert chain + sig
+                                          from header */
+} whServerImgMgrImgType;
+
 /* Forward declaration for callback function signatures */
 typedef struct whServerImgMgrContext_t whServerImgMgrContext;
 
@@ -60,6 +84,11 @@ typedef int (*whServerImgMgrVerifyMethod)(whServerImgMgrContext* context,
  * It receives the verification result and can perform actions based on
  * whether the verification succeeded or failed.
  *
+ * The action's return value is folded into the verify function's return
+ * value, but cannot mask a verification failure: if the verify method failed,
+ * the verify functions return the method's error even when the action
+ * returns WH_ERROR_OK.
+ *
  * @param[in] context Image manager context
  * @param[in] img Image structure containing verification parameters
  * @param[in] verifyResult Result from the verification method
@@ -77,12 +106,22 @@ typedef int (*whServerImgMgrVerifyAction)(whServerImgMgrContext* context,
  * and post-verification actions.
  */
 typedef struct whServerImgMgrImg {
-    uintptr_t                  addr;         /* Image address */
-    size_t                     size;         /* Image size */
-    whKeyId                    keyId;        /* Key ID for verification */
-    whNvmId                    sigNvmId;     /* NVM ID for signature */
-    whServerImgMgrVerifyMethod verifyMethod; /* Verification callback */
-    whServerImgMgrVerifyAction verifyAction; /* Post-verification action */
+    uintptr_t addr;     /* RAW: image blob. WOLFBOOT: firmware payload */
+    size_t    size;     /* RAW: blob size. WOLFBOOT: max payload size, actual
+                            size obtained from manifest header */
+    uintptr_t hdrAddr;  /* wolfBoot header address (unused for RAW). Must be
+                            2-byte aligned for WOLFBOOT/WOLFBOOT_CERT. */
+    size_t    hdrSize;  /* wolfBoot header size (unused for RAW) */
+    whKeyId   keyId;    /* RAW/WOLFBOOT: verify key ID. WOLFBOOT_CERT: unused */
+    whNvmId   sigNvmId; /* RAW: sig NVM ID. WOLFBOOT_CERT: root CA NVM ID */
+    whServerImgMgrImgType imgType; /* Controls framework loading behavior */
+    whServerImgMgrVerifyMethod verifyMethod; /* Verification callback
+                                                (required) */
+    whServerImgMgrVerifyAction
+        verifyAction; /* Post-verification action
+                         (required, use
+                         wh_Server_ImgMgrVerifyActionDefault
+                         for a no-op) */
 } whServerImgMgrImg;
 
 /*
@@ -124,11 +163,14 @@ struct whServerImgMgrContext_t {
  * @brief Initialize the image manager
  *
  * Initializes the image manager context with the provided configuration.
- * Registers the list of images to be managed.
+ * Registers the list of images to be managed. Every registered image must
+ * have both a verifyMethod and a verifyAction callback (use
+ * wh_Server_ImgMgrVerifyActionDefault for a no-op action).
  *
  * @param[in] context Image manager context to initialize
  * @param[in] config Configuration containing image list
- * @return WH_ERROR_OK on success, negative error code on failure
+ * @return WH_ERROR_OK on success, WH_ERROR_BADARGS if the configuration is
+ * invalid or any registered image is missing a callback
  */
 int wh_Server_ImgMgrInit(whServerImgMgrContext*      context,
                          const whServerImgMgrConfig* config);
@@ -138,10 +180,14 @@ int wh_Server_ImgMgrInit(whServerImgMgrContext*      context,
  *
  * Iterates through all registered images and verifies each one.
  * Calls the verification method and action callbacks for each image.
- * Populates detailed verification results for each image.
+ * Populates detailed verification results for each image. Stops at the first
+ * image whose verification returns an error (including a failed signature
+ * check), leaving later images unverified.
  *
  * @param[in] context Image manager context
- * @param[out] outResults Array to store verification results for each image
+ * @param[out] outResults Array to store verification results for each image.
+ * Every entry is initialized to WH_ERROR_ABORTED; entries for images after a
+ * failed one keep that value.
  * @param[in] outResultsCount Number of result slots in the results array (must
  * be == context->imageCount)
  * @param[out] outErrorIdx Holds the index of the image whose verification
@@ -149,7 +195,11 @@ int wh_Server_ImgMgrInit(whServerImgMgrContext*      context,
  * if return value is not WH_ERROR_OK.  If no error occurred, this value is not
  * updated.
  *
- * @return WH_ERROR_OK on success, negative error code on failure.
+ * @return WH_ERROR_OK only when every image verified successfully and every
+ * action callback succeeded. Otherwise returns the first failing image's
+ * error: the verifyMethod error (e.g. WH_ERROR_NOTVERIFIED) on a failed
+ * verification, the verifyAction error on a failed action, or another
+ * negative error code on an operational failure (key or signature load).
  */
 int wh_Server_ImgMgrVerifyAll(whServerImgMgrContext*      context,
                               whServerImgMgrVerifyResult* outResults,
@@ -164,9 +214,14 @@ int wh_Server_ImgMgrVerifyAll(whServerImgMgrContext*      context,
  *
  * @param[in] context Image manager context
  * @param[in] img Image structure to verify
- * @param[out] outResult Verification result. Only valid when function returns
- * WH_ERROR_OK.
- * @return WH_ERROR_OK on success, negative error code on failure
+ * @param[out] outResult Detailed verification results. Fields hold
+ * WH_ERROR_ABORTED for callbacks that were not reached.
+ * @return WH_ERROR_OK only when the image verified successfully and the
+ * action callback succeeded. Returns the verifyMethod error (e.g.
+ * WH_ERROR_NOTVERIFIED) on a failed verification, the verifyAction error on
+ * a failed action, WH_ERROR_NOHANDLER if img is missing a callback, or
+ * another negative error code on an operational failure (key or signature
+ * load).
  */
 int wh_Server_ImgMgrVerifyImg(whServerImgMgrContext*      context,
                               const whServerImgMgrImg*    img,
@@ -180,9 +235,11 @@ int wh_Server_ImgMgrVerifyImg(whServerImgMgrContext*      context,
  *
  * @param[in] context Image manager context
  * @param[in] imgIdx Index of image to verify
- * @param[out] outResult Verification result. Only valid when function returns
- * WH_ERROR_OK.
- * @return WH_ERROR_OK on success, negative error code on failure
+ * @param[out] outResult Detailed verification results. Fields hold
+ * WH_ERROR_ABORTED for callbacks that were not reached.
+ * @return WH_ERROR_OK only when the image verified successfully and the
+ * action callback succeeded; otherwise a negative error code as described
+ * for wh_Server_ImgMgrVerifyImg
  */
 int wh_Server_ImgMgrVerifyImgIdx(whServerImgMgrContext* context, size_t imgIdx,
                                  whServerImgMgrVerifyResult* outResult);
@@ -245,6 +302,49 @@ int wh_Server_ImgMgrVerifyMethodAesCmac(whServerImgMgrContext*   context,
  * failure
  */
 int wh_Server_ImgMgrVerifyMethodRsaSslWithSha256(
+    whServerImgMgrContext* context, const whServerImgMgrImg* img,
+    const uint8_t* key, size_t keySz, const uint8_t* sig, size_t sigSz);
+
+/**
+ * @brief wolfBoot RSA4096+SHA256 verification method
+ *
+ * Verifies a wolfBoot image using RSA4096 signature with SHA256 hash.
+ * The public key is provided by the framework (loaded from keystore).
+ * The signature is extracted from the wolfBoot header at img->hdrAddr.
+ *
+ * @param[in] context Image manager context
+ * @param[in] img Image structure with hdrAddr pointing to wolfBoot header
+ *                (must be 2-byte aligned) and addr pointing to firmware payload
+ * @param[in] key RSA4096 public key data (DER format)
+ * @param[in] keySz Size of key data
+ * @param[in] sig Unused (NULL), signature is read from wolfBoot header
+ * @param[in] sigSz Unused (0)
+ * @return WH_ERROR_OK on successful verification, negative error code on
+ * failure
+ */
+int wh_Server_ImgMgrVerifyMethodWolfBootRsa4096WithSha256(
+    whServerImgMgrContext* context, const whServerImgMgrImg* img,
+    const uint8_t* key, size_t keySz, const uint8_t* sig, size_t sigSz);
+
+/**
+ * @brief wolfBoot RSA4096+SHA256 cert chain verification method
+ *
+ * Verifies a wolfBoot image using RSA4096 signature with SHA256 hash,
+ * where the signing key is validated through a certificate chain.
+ * The root CA cert NVM ID is read from img->sigNvmId.
+ * The cert chain and signature are extracted from the wolfBoot header.
+ *
+ * @param[in] context Image manager context
+ * @param[in] img Image structure with hdrAddr pointing to wolfBoot header
+ *                (must be 2-byte aligned) and addr pointing to firmware payload
+ * @param[in] key Unused (NULL), leaf key is extracted from cert chain
+ * @param[in] keySz Unused (0)
+ * @param[in] sig Unused (NULL), signature is read from wolfBoot header
+ * @param[in] sigSz Unused (0)
+ * @return WH_ERROR_OK on successful verification, negative error code on
+ * failure
+ */
+int wh_Server_ImgMgrVerifyMethodWolfBootCertChainRsa4096WithSha256(
     whServerImgMgrContext* context, const whServerImgMgrImg* img,
     const uint8_t* key, size_t keySz, const uint8_t* sig, size_t sigSz);
 

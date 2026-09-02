@@ -36,6 +36,8 @@
 
 #include <stdint.h>  /* For sized ints */
 
+#include "wolfhsm/wh_timeout.h"
+
 /** Packet content types */
 /* Request/response packets are composed of a single fixed-length header
  * (whCommHeader) followed immediately by variable-length data between 0 and
@@ -149,12 +151,21 @@ typedef struct {
     void* transport_context;
     const void* transport_config;
     whCommSetConnectedCb connect_cb;
+    /* Unique client identifier, 1..WH_CLIENT_ID_MAX (wh_keyid.h). Identifies
+     * this client to the server; must remain constant for the life of the
+     * client context. */
     uint8_t client_id;
     uint8_t WH_PAD[7];
+#ifdef WOLFHSM_CFG_ENABLE_TIMEOUT
+    whTimeoutConfig* respTimeoutConfig;
+#endif
 } whCommClientConfig;
 
 /* Context structure for a client.  Note the client context will track the
  * request sequence number and provide a buffer for at least 1 packet.
+ *
+ * Not internally thread-safe: a single whCommClient must not be shared
+ * between threads without external synchronization.
  */
 typedef struct {
     uint64_t WH_ALIGN; /* Ensure following is 64-bit aligned */
@@ -164,13 +175,16 @@ typedef struct {
     whCommSetConnectedCb connect_cb;
     whCommHeader* hdr;
     uint8_t* data;
-    int initialized;
-    uint16_t reqid;
+    uint32_t initialized;
+    uint32_t pending; /* request sent but response not yet consumed */
     uint16_t seq;
     uint16_t size;
     uint8_t client_id;
     uint8_t server_id;
-    uint8_t WH_PAD[4];
+    uint8_t  WH_PAD[2];
+#ifdef WOLFHSM_CFG_ENABLE_TIMEOUT
+    whTimeout respTimeout;
+#endif
 } whCommClient;
 
 
@@ -187,11 +201,15 @@ int wh_CommClient_SendRequest(whCommClient* context, uint16_t magic,
     uint16_t kind, uint16_t *out_seq, uint16_t data_size, const void* data);
 
 /* If a response packet has been buffered, get the header and copy the data out
- * of the buffer.
+ * of the buffer. data_size is the capacity of the caller-supplied data buffer;
+ * if the received payload exceeds it, returns WH_ERROR_BUFFER_SIZE with
+ * *out_size set to the required size. On success *out_size holds the actual
+ * payload size.
  */
-int wh_CommClient_RecvResponse(whCommClient* context,
-        uint16_t* out_magic, uint16_t* out_kind, uint16_t* out_seq,
-        uint16_t* out_size, void* data);
+int wh_CommClient_RecvResponse(whCommClient* context, uint16_t* out_magic,
+                               uint16_t* out_kind, uint16_t* out_seq,
+                               uint16_t* out_size, uint16_t data_size,
+                               void* data);
 
 /* Get a pointer to the data portion of the internal buffer that is
  * HW_COMM_DATA_LEN bytes.
@@ -202,6 +220,24 @@ uint8_t* wh_CommClient_GetDataPtr(whCommClient* context);
  * unfinished requests can be ignored.
  */
 int wh_CommClient_Cleanup(whCommClient* context);
+
+/* Report whether a request has been sent whose matching response has not yet
+ * been consumed. Does not mutate any context state.
+ *
+ * Returns: 1 if a request is outstanding, 0 if idle,
+ *          WH_ERROR_BADARGS on NULL or uninitialized context.
+ */
+int wh_CommClient_IsRequestPending(const whCommClient* context);
+
+/* Clear the pending-request flag without touching the sequence counter.
+ * Intended as a recovery path after WH_ERROR_TIMEOUT or any other case where
+ * the caller decides to give up on a response. Because the sequence counter is
+ * left advanced, any late straggler still fails the seq check on the next
+ * RecvResponse cycle.
+ *
+ * Returns: 0 on success, WH_ERROR_BADARGS on NULL or uninitialized context.
+ */
+int wh_CommClient_AbortPending(whCommClient* context);
 
 
 /** CommServer component types */
@@ -271,11 +307,14 @@ int wh_CommServer_Init(whCommServer* context, const whCommServerConfig* config,
                 whCommSetConnectedCb connectcb, void* connectcb_arg);
 
 /* If a request packet has been buffered, get the header and copy the data out
- * of the buffer.
+ * of the buffer. data_size is the capacity of the caller-supplied data buffer;
+ * if the received payload exceeds it, returns WH_ERROR_BUFFER_SIZE with
+ * *out_size set to the required size. On success *out_size holds the actual
+ * payload size.
  */
 int wh_CommServer_RecvRequest(whCommServer* context,
         uint16_t* out_magic, uint16_t* out_kind, uint16_t* out_seq,
-        uint16_t* out_size, void* data);
+        uint16_t* out_size, uint16_t data_size, void* data);
 
 /* Upon completion of the request, send the response packet using the same seq
  * as the incoming request.  Note that overriding the seq number should only be

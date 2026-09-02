@@ -33,6 +33,13 @@
 #include "wh_test_log.h"
 #include "wh_test_lock.h"
 #include "wh_test_posix_threadsafe_stress.h"
+#include "wh_test_crypto_affinity.h"
+#include "wh_test_timeout.h"
+#include "wh_test_dma.h"
+#include "wh_test_keystore_reqsize.h"
+#ifdef WOLFHSM_CFG_ENABLE_AUTHENTICATION
+#include "wh_test_auth.h"
+#endif /* WOLFHSM_CFG_ENABLE_AUTHENTICATION */
 
 #if defined(WOLFHSM_CFG_CERTIFICATE_MANAGER)
 #include "wh_test_cert.h"
@@ -76,13 +83,31 @@ int whTest_Unit(void)
 
 #endif /* WOLFHSM_CFG_CERTIFICATE_MANAGER && !WOLFHSM_CFG_NO_CRYPTO */
 
+#ifdef WOLFHSM_CFG_DMA
+    WH_TEST_ASSERT(0 == whTest_Dma());
+#endif
+
+#if defined(WOLFHSM_CFG_ENABLE_SERVER) && !defined(WOLFHSM_CFG_NO_CRYPTO)
+    /* Keystore req_size validation */
+    WH_TEST_ASSERT(0 == whTest_KeystoreReqSize());
+#endif /* WOLFHSM_CFG_ENABLE_SERVER && !WOLFHSM_CFG_NO_CRYPTO */
+
     /* Comm tests */
     WH_TEST_ASSERT(0 == whTest_Comm());
     WH_TEST_ASSERT(0 == whTest_ClientServer());
 
+#ifdef WOLFHSM_CFG_ENABLE_AUTHENTICATION
+    /* Auth tests */
+    WH_TEST_ASSERT(0 == whTest_AuthMEM());
+#endif /* WOLFHSM_CFG_ENABLE_AUTHENTICATION */
+
 #ifndef WOLFHSM_CFG_NO_CRYPTO
     /* Crypto Tests */
     WH_TEST_ASSERT(0 == whTest_Crypto());
+
+#if defined(WOLF_CRYPTO_CB) && defined(WOLFHSM_CFG_CRYPTO_AFFINITY)
+    WH_TEST_ASSERT(0 == whTest_CryptoAffinity());
+#endif
 
 #if defined(WOLFHSM_CFG_SERVER_IMG_MGR) && !defined(WOLFHSM_CFG_NO_CRYPTO)
     /* Image Manager Tests */
@@ -110,6 +135,10 @@ int whTest_Unit(void)
 #endif
 
 #endif /* !WOLFHSM_CFG_NO_CRYPTO */
+
+#if defined(WOLFHSM_CFG_ENABLE_TIMEOUT) && defined(WOLFHSM_CFG_TEST_POSIX)
+    WH_TEST_ASSERT(0 == whTest_TimeoutPosix());
+#endif
 
     return 0;
 }
@@ -143,6 +172,14 @@ int whTest_ClientConfig(whClientConfig* clientCfg)
 #if defined(WOLFHSM_CFG_TEST_WOLFCRYPTTEST)
     WH_TEST_RETURN_ON_FAIL(whTest_WolfCryptTestCfg(clientCfg));
 #endif /* WOLFHSM_CFG_TEST_WOLFCRYPTTEST */
+
+#if defined(WOLFHSM_CFG_ENABLE_TIMEOUT)
+    WH_TEST_RETURN_ON_FAIL(whTest_TimeoutClientConfig(clientCfg));
+#endif /* WOLFHSM_CFG_ENABLE_TIMEOUT */
+
+#ifdef WOLFHSM_CFG_ENABLE_AUTHENTICATION
+    WH_TEST_RETURN_ON_FAIL(whTest_AuthTCP(clientCfg));
+#endif /* WOLFHSM_CFG_ENABLE_AUTHENTICATION */
 
     return WH_ERROR_OK;
 }

@@ -13,6 +13,7 @@ SHARED_CONFIG_DIR   ?= $(PROJECT_DIR)/../
 WOLFSSL_DIR			?= ../../../../wolfssl
 WOLFHSM_DIR			?= ../../../
 WOLFHSM_PORT_DIR	?= $(WOLFHSM_DIR)/port/posix
+WOLFHSM_DEMO_CLIENT_DIR	?= $(WOLFHSM_DIR)/examples/demo/client
 
 # Output directory for build files
 BUILD_DIR			?= $(PROJECT_DIR)/Build
@@ -23,13 +24,20 @@ INC =   -I$(PROJECT_DIR) \
 		-I$(SHARED_CONFIG_DIR) \
 		-I$(WOLFSSL_DIR) \
 		-I$(WOLFHSM_DIR) \
-		-I$(WOLFHSM_PORT_DIR)
+		-I$(WOLFHSM_PORT_DIR) \
+		-I$(WOLFHSM_DEMO_CLIENT_DIR)
 
 # POSIX requires C source be defined before any header
 DEF += -D_POSIX_C_SOURCE=200809L
 
-# Library configuration defines for user-supplied settings
-DEF += -DWOLFSSL_USER_SETTINGS -DWOLFHSM_CFG
+# Library configuration defines for user-supplied settings.
+# When linking against an installed wolfSSL (WOLFSSL_LIB=1), skip
+# WOLFSSL_USER_SETTINGS so the installed library's compiled-in options.h
+# is used instead.
+DEF += -DWOLFHSM_CFG
+ifneq ($(WOLFSSL_LIB),1)
+DEF += -DWOLFSSL_USER_SETTINGS
+endif
 
 
 # Architecture flags for assembler, C compiler and linker
@@ -58,6 +66,12 @@ endif
 
 # Set to @ if you want to suppress command echo
 CMD_ECHO ?=
+
+# Add code coverage option
+ifeq ($(COVERAGE),1)
+    CFLAGS += --coverage
+    LDFLAGS += --coverage
+endif
 
 # Check if DEBUG is set to 1 and append debug flags
 ifeq ($(DEBUG),1)
@@ -92,8 +106,19 @@ ifeq ($(TLS),1)
 CFLAGS += -DWOLFHSM_CFG_TLS
 endif
 
+# Support an authentication-capable build
+ifeq ($(AUTH),1)
+DEF += -DWOLFHSM_CFG_ENABLE_AUTHENTICATION
+endif
+
 ifeq ($(DMA),1)
 CFLAGS += -DWOLFHSM_CFG_DMA
+endif
+
+# Provision the keywrap demo's trusted KEK in NVM. Off by default so the
+# client-only test suite sees an empty NVM; enable to run the keywrap demo.
+ifeq ($(DEMO_KEK),1)
+CFLAGS += -DWH_POSIX_PROVISION_DEMO_KEK
 endif
 
 ## Source files
@@ -102,9 +127,18 @@ SRC_ASM +=
 
 # wolfCrypt source files
 ifneq ($(NOCRYPTO),1)
+ifeq ($(WOLFSSL_LIB),1)
+# Link against an installed wolfSSL library instead of compiling sources.
+# Set WOLFSSL_LIBDIR for a non-default install path.
+LIBS += -lwolfssl
+ifneq ($(WOLFSSL_LIBDIR),)
+LDFLAGS += -L$(WOLFSSL_LIBDIR)
+endif
+else
 SRC_C += $(wildcard $(WOLFSSL_DIR)/wolfcrypt/src/*.c)
 # wolfSSL source files
 SRC_C += $(wildcard $(WOLFSSL_DIR)/src/*.c)
+endif
 else
 DEF += -DWOLFHSM_CFG_NO_CRYPTO
 endif

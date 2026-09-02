@@ -34,6 +34,137 @@ static const byte key256[] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
 enum { DECRYPT = 0, ENCRYPT = 1 };
 
 #if defined(WOLFSSL_AES_COUNTER)
+#ifdef WOLFHSM_CFG_DMA
+static int _benchAesCtrDma(whClientContext* client, whBenchOpContext* ctx,
+                           int id, const uint8_t* key, size_t keyLen,
+                           int encrypt)
+{
+    int            ret       = 0;
+    int            needEvict = 0;
+    whKeyId        keyId     = WH_KEYID_ERASED;
+    Aes            aes[1];
+    char           keyLabel[] = "key label";
+    const size_t   inLen = WOLFHSM_CFG_BENCH_DMA_BUFFER_SIZE / 2;
+    int            i;
+    const uint8_t* in  = NULL;
+    uint8_t*       out = NULL;
+
+    (void)wh_Client_SetDmaMode(client, 1);
+
+#if defined(WOLFHSM_CFG_TEST_POSIX)
+    /* Allocate buffers using XMALLOC with heap hints for DMA */
+    if (ctx->transportType == WH_BENCH_TRANSPORT_POSIX_DMA) {
+        void* heap =
+            posixTransportShm_GetDmaHeap(client->comm->transport_context);
+        in = XMALLOC(inLen, heap, DYNAMIC_TYPE_TMP_BUFFER);
+        if (in == NULL) {
+            WH_BENCH_PRINTF("Failed to allocate memory for DMA input\n");
+            return WH_ERROR_NOSPACE;
+        }
+
+        out = XMALLOC(inLen, heap, DYNAMIC_TYPE_TMP_BUFFER);
+        if (out == NULL) {
+            WH_BENCH_PRINTF("Failed to allocate memory for DMA output\n");
+            XFREE((uint8_t*)in, heap, DYNAMIC_TYPE_TMP_BUFFER);
+            return WH_ERROR_NOSPACE;
+        }
+    }
+    else
+#endif /* WOLFHSM_CFG_TEST_POSIX */
+    {
+        in  = WH_BENCH_DMA_BUFFER;
+        out = (uint8_t*)in + inLen;
+    }
+
+#if defined(WOLFHSM_CFG_BENCH_INIT_DATA_BUFFERS)
+    /* Initialize the buffers with something non-zero */
+    memset((uint8_t*)in, 0xAA, inLen);
+    memset(out, 0xAA, inLen);
+#endif
+
+    /* Initialize the aes struct */
+    ret = wc_AesInit(aes, NULL, WH_CLIENT_DEVID(client));
+    if (ret != 0) {
+        WH_BENCH_PRINTF("Failed to wc_AesInit %d\n", ret);
+        goto exit;
+    }
+
+    /* cache the key on the HSM */
+    ret = wh_Client_KeyCache(client, WH_NVM_FLAGS_USAGE_ANY, (uint8_t*)keyLabel,
+                            sizeof(keyLabel), (uint8_t*)key, keyLen, &keyId);
+    if (ret != 0) {
+        WH_BENCH_PRINTF("Failed to wh_Client_KeyCache %d\n", ret);
+        goto exit;
+    }
+
+    needEvict = 1;
+
+    /* set the keyId on the struct */
+    ret = wh_Client_AesSetKeyId(aes, keyId);
+    if (ret != 0) {
+        WH_BENCH_PRINTF("Failed to wh_Client_SetKeyIdAes %d\n", ret);
+        goto exit;
+    }
+
+    ret = wh_Bench_SetDataSize(ctx, id, inLen);
+    if (ret != 0) {
+        WH_BENCH_PRINTF("Failed to wh_Bench_SetDataSize %d\n", ret);
+        goto exit;
+    }
+
+    for (i = 0; i < WOLFHSM_CFG_BENCH_CRYPT_ITERS; i++) {
+        int benchStartRet;
+        int benchStopRet;
+
+        /* Encrypt and decrypt are the same operation for AES-CTR */
+        benchStartRet = wh_Bench_StartOp(ctx, id);
+        ret           = wc_AesCtrEncrypt(aes, out, in, inLen);
+        benchStopRet  = wh_Bench_StopOp(ctx, id);
+
+        if (benchStartRet != 0) {
+            WH_BENCH_PRINTF("Failed to wh_Bench_StartOp %d\n", benchStartRet);
+            ret = benchStartRet;
+            goto exit;
+        }
+        if (ret != 0) {
+            WH_BENCH_PRINTF("Failed to wc_AesCtr %s %d\n",
+                            encrypt ? "Encrypt" : "Decrypt", ret);
+            goto exit;
+        }
+        if (benchStopRet != 0) {
+            WH_BENCH_PRINTF("Failed to wh_Bench_StopOp %d\n", benchStopRet);
+            ret = benchStopRet;
+            goto exit;
+        }
+    }
+
+exit:
+    wc_AesFree(aes);
+
+    if (needEvict) {
+        int evictRet = wh_Client_KeyEvict(client, keyId);
+        if (evictRet != 0) {
+            WH_BENCH_PRINTF("Failed to wh_Client_KeyEvict %d\n", evictRet);
+            if (ret == 0) {
+                ret = evictRet;
+            }
+        }
+    }
+
+#if defined(WOLFHSM_CFG_TEST_POSIX)
+    if (ctx->transportType == WH_BENCH_TRANSPORT_POSIX_DMA) {
+        /* if static memory was used with DMA then use XFREE */
+        void* heap =
+            posixTransportShm_GetDmaHeap(client->comm->transport_context);
+        XFREE((uint8_t*)in, heap, DYNAMIC_TYPE_TMP_BUFFER);
+        XFREE(out, heap, DYNAMIC_TYPE_TMP_BUFFER);
+    }
+#endif /* WOLFHSM_CFG_TEST_POSIX */
+
+    return ret;
+}
+#endif /* WOLFHSM_CFG_DMA */
+
 static int _benchAesCtr(whClientContext* client, whBenchOpContext* ctx, int id,
                         const uint8_t* key, size_t keyLen, int encrypt)
 {
@@ -48,6 +179,8 @@ static int _benchAesCtr(whClientContext* client, whBenchOpContext* ctx, int id,
         WC_AES_BLOCK_SIZE;
     int i;
 
+    (void)wh_Client_SetDmaMode(client, 0);
+
 #if defined(WOLFHSM_CFG_BENCH_INIT_DATA_BUFFERS)
     /* Initialize the input buffer with something non-zero */
     memset(WH_BENCH_DATA_IN_BUFFER, 0xAA, inLen);
@@ -55,10 +188,10 @@ static int _benchAesCtr(whClientContext* client, whBenchOpContext* ctx, int id,
 #endif
 
     /* Initialize the aes struct */
-    ret = wc_AesInit(aes, NULL, WH_DEV_ID);
+    ret = wc_AesInit(aes, NULL, WH_CLIENT_DEVID(client));
     if (ret != 0) {
         WH_BENCH_PRINTF("Failed to wc_AesInit %d\n", ret);
-        return ret;
+        goto exit;
     }
 
     /* cache the key on the HSM */
@@ -88,18 +221,11 @@ static int _benchAesCtr(whClientContext* client, whBenchOpContext* ctx, int id,
         int benchStartRet;
         int benchStopRet;
 
-        if (encrypt) {
-            benchStartRet = wh_Bench_StartOp(ctx, id);
-            ret           = wc_AesCtrEncrypt(aes, WH_BENCH_DATA_OUT_BUFFER,
-                                             WH_BENCH_DATA_IN_BUFFER, inLen);
-            benchStopRet  = wh_Bench_StopOp(ctx, id);
-        }
-        else {
-            benchStartRet = wh_Bench_StartOp(ctx, id);
-            ret           = wc_AesCtrEncrypt(aes, WH_BENCH_DATA_OUT_BUFFER,
-                                             WH_BENCH_DATA_IN_BUFFER, inLen);
-            benchStopRet  = wh_Bench_StopOp(ctx, id);
-        }
+        /* Encrypt and decrypt are the same operation for AES-CTR */
+        benchStartRet = wh_Bench_StartOp(ctx, id);
+        ret           = wc_AesCtrEncrypt(aes, WH_BENCH_DATA_OUT_BUFFER,
+                                         WH_BENCH_DATA_IN_BUFFER, inLen);
+        benchStopRet  = wh_Bench_StopOp(ctx, id);
 
         if (benchStartRet != 0) {
             WH_BENCH_PRINTF("Failed to wh_Bench_StartOp %d\n", benchStartRet);
@@ -107,7 +233,7 @@ static int _benchAesCtr(whClientContext* client, whBenchOpContext* ctx, int id,
             goto exit;
         }
         if (ret != 0) {
-            WH_BENCH_PRINTF("Failed to wc_AesCtrc%s %d\n",
+            WH_BENCH_PRINTF("Failed to wc_AesCtr %s %d\n",
                             encrypt ? "Encrypt" : "Decrypt", ret);
             goto exit;
         }
@@ -130,6 +256,7 @@ exit:
             }
         }
     }
+
     return ret;
 }
 
@@ -165,8 +292,210 @@ int wh_Bench_Mod_Aes256CTRDecrypt(whClientContext*  client,
                         DECRYPT);
 }
 
+int wh_Bench_Mod_Aes128CTREncryptDma(whClientContext*  client,
+                                     whBenchOpContext* ctx, int id,
+                                     void* params)
+{
+#if defined(WOLFHSM_CFG_DMA)
+    (void)params;
+    return _benchAesCtrDma(client, ctx, id, (uint8_t*)key128, sizeof(key128),
+                           ENCRYPT);
+#else
+    (void)client;
+    (void)ctx;
+    (void)id;
+    (void)params;
+    return WH_ERROR_NOTIMPL;
+#endif
+}
+
+int wh_Bench_Mod_Aes128CTRDecryptDma(whClientContext*  client,
+                                     whBenchOpContext* ctx, int id,
+                                     void* params)
+{
+#if defined(WOLFHSM_CFG_DMA)
+    (void)params;
+    return _benchAesCtrDma(client, ctx, id, (uint8_t*)key128, sizeof(key128),
+                           DECRYPT);
+#else
+    (void)client;
+    (void)ctx;
+    (void)id;
+    (void)params;
+    return WH_ERROR_NOTIMPL;
+#endif
+}
+
+int wh_Bench_Mod_Aes256CTREncryptDma(whClientContext*  client,
+                                     whBenchOpContext* ctx, int id,
+                                     void* params)
+{
+#if defined(WOLFHSM_CFG_DMA)
+    (void)params;
+    return _benchAesCtrDma(client, ctx, id, (uint8_t*)key256, sizeof(key256),
+                           ENCRYPT);
+#else
+    (void)client;
+    (void)ctx;
+    (void)id;
+    (void)params;
+    return WH_ERROR_NOTIMPL;
+#endif
+}
+
+int wh_Bench_Mod_Aes256CTRDecryptDma(whClientContext*  client,
+                                     whBenchOpContext* ctx, int id,
+                                     void* params)
+{
+#if defined(WOLFHSM_CFG_DMA)
+    (void)params;
+    return _benchAesCtrDma(client, ctx, id, (uint8_t*)key256, sizeof(key256),
+                           DECRYPT);
+#else
+    (void)client;
+    (void)ctx;
+    (void)id;
+    (void)params;
+    return WH_ERROR_NOTIMPL;
+#endif
+}
+
 #endif /* WOLFSSL_AES_COUNTER */
 #if defined(HAVE_AES_ECB)
+#if defined(WOLFHSM_CFG_DMA)
+static int _benchAesEcbDma(whClientContext* client, whBenchOpContext* ctx,
+                           int id, const uint8_t* key, size_t keyLen,
+                           int encrypt)
+{
+    int            ret       = 0;
+    int            needEvict = 0;
+    whKeyId        keyId     = WH_KEYID_ERASED;
+    Aes            aes[1];
+    char           keyLabel[]            = "key label";
+    const size_t   inLen = WOLFHSM_CFG_BENCH_DMA_BUFFER_SIZE / 2;
+    int            i;
+    const uint8_t* in  = NULL;
+    uint8_t*       out = NULL;
+
+    (void)wh_Client_SetDmaMode(client, 1);
+
+#if defined(WOLFHSM_CFG_TEST_POSIX)
+    /* Allocate buffers using XMALLOC with heap hints for DMA */
+    if (ctx->transportType == WH_BENCH_TRANSPORT_POSIX_DMA) {
+        void* heap =
+            posixTransportShm_GetDmaHeap(client->comm->transport_context);
+        in = XMALLOC(inLen, heap, DYNAMIC_TYPE_TMP_BUFFER);
+        if (in == NULL) {
+            WH_BENCH_PRINTF("Failed to allocate memory for DMA input\n");
+            return WH_ERROR_NOSPACE;
+        }
+
+        out = XMALLOC(inLen, heap, DYNAMIC_TYPE_TMP_BUFFER);
+        if (out == NULL) {
+            WH_BENCH_PRINTF("Failed to allocate memory for DMA output\n");
+            XFREE((uint8_t*)in, heap, DYNAMIC_TYPE_TMP_BUFFER);
+            return WH_ERROR_NOSPACE;
+        }
+    }
+    else
+#endif /* WOLFHSM_CFG_TEST_POSIX */
+    {
+        in  = WH_BENCH_DMA_BUFFER;
+        out = (uint8_t*)in + inLen;
+    }
+
+#if defined(WOLFHSM_CFG_BENCH_INIT_DATA_BUFFERS)
+    /* Initialize the input buffer with something non-zero */
+    memset((uint8_t*)in, 0xAA, inLen);
+    memset(out, 0xAA, inLen);
+#endif
+
+    /* Initialize the aes struct */
+    ret = wc_AesInit(aes, NULL, WH_CLIENT_DEVID(client));
+    if (ret != 0) {
+        WH_BENCH_PRINTF("Failed to wc_AesInit %d\n", ret);
+        goto exit;
+    }
+
+    /* cache the key on the HSM */
+    ret = wh_Client_KeyCache(client, WH_NVM_FLAGS_USAGE_ANY, (uint8_t*)keyLabel,
+                             sizeof(keyLabel), (uint8_t*)key, keyLen, &keyId);
+    if (ret != 0) {
+        WH_BENCH_PRINTF("Failed to wh_Client_KeyCache %d\n", ret);
+        goto exit;
+    }
+
+    needEvict = 1;
+
+    /* set the keyId on the struct */
+    ret = wh_Client_AesSetKeyId(aes, keyId);
+    if (ret != 0) {
+        WH_BENCH_PRINTF("Failed to wh_Client_SetKeyIdAes %d\n", ret);
+        goto exit;
+    }
+
+    ret = wh_Bench_SetDataSize(ctx, id, inLen);
+    if (ret != 0) {
+        WH_BENCH_PRINTF("Failed to wh_Bench_SetDataSize %d\n", ret);
+        goto exit;
+    }
+
+    /* Perform the benchmark */
+    for (i = 0; i < WOLFHSM_CFG_BENCH_CRYPT_ITERS; i++) {
+        int benchStartRet;
+        int benchStopRet;
+
+        if (encrypt) {
+            benchStartRet = wh_Bench_StartOp(ctx, id);
+            ret           = wc_AesEcbEncrypt(aes, out, in, inLen);
+            benchStopRet  = wh_Bench_StopOp(ctx, id);
+        }
+        else {
+            benchStartRet = wh_Bench_StartOp(ctx, id);
+            ret           = wc_AesEcbDecrypt(aes, out, in, inLen);
+            benchStopRet  = wh_Bench_StopOp(ctx, id);
+        }
+
+        if (benchStartRet != 0) {
+            WH_BENCH_PRINTF("Failed to wh_Bench_StartOp %d\n", benchStartRet);
+            ret = benchStartRet;
+            goto exit;
+        }
+        if (ret != 0) {
+            WH_BENCH_PRINTF("Failed to wc_AesEcb%s %d\n",
+                            encrypt ? "Encrypt" : "Decrypt", ret);
+            goto exit;
+        }
+        if (benchStopRet != 0) {
+            WH_BENCH_PRINTF("Failed to wh_Bench_StopOp %d\n", benchStopRet);
+            ret = benchStopRet;
+            goto exit;
+        }
+    }
+
+exit:
+    if (needEvict) {
+        (void)wh_Client_KeyEvict(client, keyId);
+    }
+    wc_AesFree(aes);
+
+#if defined(WOLFHSM_CFG_TEST_POSIX)
+    if (ctx->transportType == WH_BENCH_TRANSPORT_POSIX_DMA) {
+        void* heap =
+            posixTransportShm_GetDmaHeap(client->comm->transport_context);
+        if (in != NULL) {
+            XFREE((uint8_t*)in, heap, DYNAMIC_TYPE_TMP_BUFFER);
+        }
+        if (out != NULL) {
+            XFREE(out, heap, DYNAMIC_TYPE_TMP_BUFFER);
+        }
+    }
+#endif /* WOLFHSM_CFG_TEST_POSIX */
+
+    return ret;
+}
+#endif /* WOLFHSM_CFG_DMA */
+
 static int _benchAesEcb(whClientContext* client, whBenchOpContext* ctx, int id,
                         const uint8_t* key, size_t keyLen, int encrypt)
 {
@@ -181,6 +510,8 @@ static int _benchAesEcb(whClientContext* client, whBenchOpContext* ctx, int id,
         WC_AES_BLOCK_SIZE;
     int i;
 
+    (void)wh_Client_SetDmaMode(client, 0);
+
 #if defined(WOLFHSM_CFG_BENCH_INIT_DATA_BUFFERS)
     /* Initialize the input buffer with something non-zero */
     memset(WH_BENCH_DATA_IN_BUFFER, 0xAA, inLen);
@@ -188,10 +519,10 @@ static int _benchAesEcb(whClientContext* client, whBenchOpContext* ctx, int id,
 #endif
 
     /* Initialize the aes struct */
-    ret = wc_AesInit(aes, NULL, WH_DEV_ID);
+    ret = wc_AesInit(aes, NULL, WH_CLIENT_DEVID(client));
     if (ret != 0) {
         WH_BENCH_PRINTF("Failed to wc_AesInit %d\n", ret);
-        return ret;
+        goto exit;
     }
 
     /* cache the key on the HSM */
@@ -297,9 +628,220 @@ int wh_Bench_Mod_Aes256ECBDecrypt(whClientContext*  client,
     return _benchAesEcb(client, ctx, id, (uint8_t*)key256, sizeof(key256),
                         DECRYPT);
 }
+
+int wh_Bench_Mod_Aes128ECBEncryptDma(whClientContext*  client,
+                                     whBenchOpContext* ctx, int id,
+                                     void* params)
+{
+#if defined(WOLFHSM_CFG_DMA)
+    (void)params;
+    return _benchAesEcbDma(client, ctx, id, (uint8_t*)key128, sizeof(key128),
+                           ENCRYPT);
+#else
+    (void)client;
+    (void)ctx;
+    (void)id;
+    (void)params;
+    return WH_ERROR_NOTIMPL;
+#endif
+}
+
+int wh_Bench_Mod_Aes128ECBDecryptDma(whClientContext*  client,
+                                     whBenchOpContext* ctx, int id,
+                                     void* params)
+{
+#if defined(WOLFHSM_CFG_DMA)
+    (void)params;
+    return _benchAesEcbDma(client, ctx, id, (uint8_t*)key128, sizeof(key128),
+                           DECRYPT);
+#else
+    (void)client;
+    (void)ctx;
+    (void)id;
+    (void)params;
+    return WH_ERROR_NOTIMPL;
+#endif
+}
+
+int wh_Bench_Mod_Aes256ECBEncryptDma(whClientContext*  client,
+                                     whBenchOpContext* ctx, int id,
+                                     void* params)
+{
+#if defined(WOLFHSM_CFG_DMA)
+    (void)params;
+    return _benchAesEcbDma(client, ctx, id, (uint8_t*)key256, sizeof(key256),
+                           ENCRYPT);
+#else
+    (void)client;
+    (void)ctx;
+    (void)id;
+    (void)params;
+    return WH_ERROR_NOTIMPL;
+#endif
+}
+
+int wh_Bench_Mod_Aes256ECBDecryptDma(whClientContext*  client,
+                                     whBenchOpContext* ctx, int id,
+                                     void* params)
+{
+#if defined(WOLFHSM_CFG_DMA)
+    (void)params;
+    return _benchAesEcbDma(client, ctx, id, (uint8_t*)key256, sizeof(key256),
+                           DECRYPT);
+#else
+    (void)client;
+    (void)ctx;
+    (void)id;
+    (void)params;
+    return WH_ERROR_NOTIMPL;
+#endif
+}
 #endif /* HAVE_AES_ECB */
 
 #if defined(HAVE_AES_CBC)
+#if defined(WOLFHSM_CFG_DMA)
+static int _benchAesCbcDma(whClientContext* client, whBenchOpContext* ctx,
+                           int id, const uint8_t* key, size_t keyLen,
+                           int encrypt)
+{
+    int            ret       = 0;
+    int            needEvict = 0;
+    whKeyId        keyId     = WH_KEYID_ERASED;
+    Aes            aes[1];
+    char           keyLabel[]            = "key label";
+    byte           iv[WC_AES_BLOCK_SIZE] = {0, 1, 2,  3,  4,  5,  6,  7,
+                                            8, 9, 10, 11, 12, 13, 14, 15};
+    const size_t   inLen = WOLFHSM_CFG_BENCH_DMA_BUFFER_SIZE / 2;
+    int            i;
+    const uint8_t* in  = NULL;
+    uint8_t*       out = NULL;
+
+    (void)wh_Client_SetDmaMode(client, 1);
+
+#if defined(WOLFHSM_CFG_TEST_POSIX)
+    /* Allocate buffers using XMALLOC with heap hints for DMA */
+    if (ctx->transportType == WH_BENCH_TRANSPORT_POSIX_DMA) {
+        void* heap =
+            posixTransportShm_GetDmaHeap(client->comm->transport_context);
+        in = XMALLOC(inLen, heap, DYNAMIC_TYPE_TMP_BUFFER);
+        if (in == NULL) {
+            WH_BENCH_PRINTF("Failed to allocate memory for DMA input\n");
+            return WH_ERROR_NOSPACE;
+        }
+
+        out = XMALLOC(inLen, heap, DYNAMIC_TYPE_TMP_BUFFER);
+        if (out == NULL) {
+            WH_BENCH_PRINTF("Failed to allocate memory for DMA output\n");
+            XFREE((uint8_t*)in, heap, DYNAMIC_TYPE_TMP_BUFFER);
+            return WH_ERROR_NOSPACE;
+        }
+    }
+    else
+#endif /* WOLFHSM_CFG_TEST_POSIX */
+    {
+        in  = WH_BENCH_DMA_BUFFER;
+        out = (uint8_t*)in + inLen;
+    }
+
+#if defined(WOLFHSM_CFG_BENCH_INIT_DATA_BUFFERS)
+    /* Initialize the input buffer with something non-zero */
+    memset((uint8_t*)in, 0xAA, inLen);
+    memset(out, 0xAA, inLen);
+#endif
+
+    /* Initialize the aes struct */
+    ret = wc_AesInit(aes, NULL, WH_CLIENT_DEVID(client));
+    if (ret != 0) {
+        WH_BENCH_PRINTF("Failed to wc_AesInit %d\n", ret);
+        goto exit;
+    }
+
+    /* cache the key on the HSM */
+    ret = wh_Client_KeyCache(client, WH_NVM_FLAGS_USAGE_ANY, (uint8_t*)keyLabel,
+                             sizeof(keyLabel), (uint8_t*)key, keyLen, &keyId);
+    if (ret != 0) {
+        WH_BENCH_PRINTF("Failed to wh_Client_KeyCache %d\n", ret);
+        goto exit;
+    }
+
+    needEvict = 1;
+
+    /* set the keyId on the struct */
+    ret = wh_Client_AesSetKeyId(aes, keyId);
+    if (ret != 0) {
+        WH_BENCH_PRINTF("Failed to wh_Client_SetKeyIdAes %d\n", ret);
+        goto exit;
+    }
+
+    ret = wh_Bench_SetDataSize(ctx, id, inLen);
+    if (ret != 0) {
+        WH_BENCH_PRINTF("Failed to wh_Bench_SetDataSize %d\n", ret);
+        goto exit;
+    }
+
+    /* Perform the benchmark */
+    for (i = 0; i < WOLFHSM_CFG_BENCH_CRYPT_ITERS; i++) {
+        int benchStartRet;
+        int benchStopRet;
+
+        /* Reset IV for each iteration to ensure independent operations */
+        ret = wc_AesSetIV(aes, iv);
+        if (ret != 0) {
+            WH_BENCH_PRINTF("Failed to wc_AesSetIV %d\n", ret);
+            goto exit;
+        }
+
+        if (encrypt) {
+            benchStartRet = wh_Bench_StartOp(ctx, id);
+            ret           = wc_AesCbcEncrypt(aes, out, in, inLen);
+            benchStopRet  = wh_Bench_StopOp(ctx, id);
+        }
+        else {
+            benchStartRet = wh_Bench_StartOp(ctx, id);
+            ret           = wc_AesCbcDecrypt(aes, out, in, inLen);
+            benchStopRet  = wh_Bench_StopOp(ctx, id);
+        }
+
+        if (benchStartRet != 0) {
+            WH_BENCH_PRINTF("Failed to wh_Bench_StartOp %d\n", benchStartRet);
+            ret = benchStartRet;
+            goto exit;
+        }
+        if (ret != 0) {
+            WH_BENCH_PRINTF("Failed to wc_AesCbc%s %d\n",
+                            encrypt ? "Encrypt" : "Decrypt", ret);
+            goto exit;
+        }
+        if (benchStopRet != 0) {
+            WH_BENCH_PRINTF("Failed to wh_Bench_StopOp %d\n", benchStopRet);
+            ret = benchStopRet;
+            goto exit;
+        }
+    }
+
+exit:
+    if (needEvict) {
+        (void)wh_Client_KeyEvict(client, keyId);
+    }
+    wc_AesFree(aes);
+
+#if defined(WOLFHSM_CFG_TEST_POSIX)
+    if (ctx->transportType == WH_BENCH_TRANSPORT_POSIX_DMA) {
+        void* heap =
+            posixTransportShm_GetDmaHeap(client->comm->transport_context);
+        if (in != NULL) {
+            XFREE((uint8_t*)in, heap, DYNAMIC_TYPE_TMP_BUFFER);
+        }
+        if (out != NULL) {
+            XFREE(out, heap, DYNAMIC_TYPE_TMP_BUFFER);
+        }
+    }
+#endif /* WOLFHSM_CFG_TEST_POSIX */
+
+    return ret;
+}
+#endif /* WOLFHSM_CFG_DMA */
+
 static int _benchAesCbc(whClientContext* client, whBenchOpContext* ctx, int id,
                         const uint8_t* key, size_t keyLen, int encrypt)
 {
@@ -308,11 +850,15 @@ static int _benchAesCbc(whClientContext* client, whBenchOpContext* ctx, int id,
     whKeyId keyId     = WH_KEYID_ERASED;
     Aes     aes[1];
     char    keyLabel[] = "key label";
+    byte    iv[WC_AES_BLOCK_SIZE] = {0, 1, 2,  3,  4,  5,  6,  7,
+                                     8, 9, 10, 11, 12, 13, 14, 15};
     /* Input size is largest multiple of AES block size that fits in buffer */
     const size_t inLen =
         (WOLFHSM_CFG_BENCH_DATA_BUFFER_SIZE / WC_AES_BLOCK_SIZE) *
         WC_AES_BLOCK_SIZE;
     int i;
+
+    (void)wh_Client_SetDmaMode(client, 0);
 
 #if defined(WOLFHSM_CFG_BENCH_INIT_DATA_BUFFERS)
     /* Initialize the input buffer with something non-zero */
@@ -321,10 +867,10 @@ static int _benchAesCbc(whClientContext* client, whBenchOpContext* ctx, int id,
 #endif
 
     /* Initialize the aes struct */
-    ret = wc_AesInit(aes, NULL, WH_DEV_ID);
+    ret = wc_AesInit(aes, NULL, WH_CLIENT_DEVID(client));
     if (ret != 0) {
         WH_BENCH_PRINTF("Failed to wc_AesInit %d\n", ret);
-        return ret;
+        goto exit;
     }
 
     /* cache the key on the HSM */
@@ -353,6 +899,13 @@ static int _benchAesCbc(whClientContext* client, whBenchOpContext* ctx, int id,
     for (i = 0; i < WOLFHSM_CFG_BENCH_CRYPT_ITERS; i++) {
         int benchStartRet;
         int benchStopRet;
+
+        /* Reset IV for each iteration to ensure independent operations */
+        ret = wc_AesSetIV(aes, iv);
+        if (ret != 0) {
+            WH_BENCH_PRINTF("Failed to wc_AesSetIV %d\n", ret);
+            goto exit;
+        }
 
         if (encrypt) {
             benchStartRet = wh_Bench_StartOp(ctx, id);
@@ -431,6 +984,74 @@ int wh_Bench_Mod_Aes256CBCDecrypt(whClientContext*  client,
     return _benchAesCbc(client, ctx, id, (uint8_t*)key256, sizeof(key256),
                         DECRYPT);
 }
+
+int wh_Bench_Mod_Aes128CBCEncryptDma(whClientContext*  client,
+                                     whBenchOpContext* ctx, int id,
+                                     void* params)
+{
+#if defined(WOLFHSM_CFG_DMA)
+    (void)params;
+    return _benchAesCbcDma(client, ctx, id, (uint8_t*)key128, sizeof(key128),
+                           ENCRYPT);
+#else
+    (void)client;
+    (void)ctx;
+    (void)id;
+    (void)params;
+    return WH_ERROR_NOTIMPL;
+#endif
+}
+
+int wh_Bench_Mod_Aes128CBCDecryptDma(whClientContext*  client,
+    whBenchOpContext* ctx, int id,
+    void* params)
+{
+#if defined(WOLFHSM_CFG_DMA)
+    (void)params;
+    return _benchAesCbcDma(client, ctx, id, (uint8_t*)key128, sizeof(key128),
+                           DECRYPT);
+#else
+    (void)client;
+    (void)ctx;
+    (void)id;
+    (void)params;
+    return WH_ERROR_NOTIMPL;
+#endif
+}
+
+int wh_Bench_Mod_Aes256CBCEncryptDma(whClientContext*  client,
+    whBenchOpContext* ctx, int id,
+    void* params)
+{
+#if defined(WOLFHSM_CFG_DMA)
+    (void)params;
+    return _benchAesCbcDma(client, ctx, id, (uint8_t*)key256, sizeof(key256),
+                           ENCRYPT);
+#else
+    (void)client;
+    (void)ctx;
+    (void)id;
+    (void)params;
+    return WH_ERROR_NOTIMPL;
+#endif
+}
+
+int wh_Bench_Mod_Aes256CBCDecryptDma(whClientContext*  client,
+    whBenchOpContext* ctx, int id,
+    void* params)
+{
+#if defined(WOLFHSM_CFG_DMA)
+    (void)params;
+    return _benchAesCbcDma(client, ctx, id, (uint8_t*)key256, sizeof(key256),
+                           DECRYPT);
+#else
+    (void)client;
+    (void)ctx;
+    (void)id;
+    (void)params;
+    return WH_ERROR_NOTIMPL;
+#endif
+}
 #endif /* HAVE_AES_CBC */
 
 #if defined(HAVE_AESGCM)
@@ -454,6 +1075,8 @@ static int _benchAesGcmDma(whClientContext* client, whBenchOpContext* ctx,
     int            i;
     const uint8_t* in  = NULL;
     uint8_t*       out = NULL;
+
+    (void)wh_Client_SetDmaMode(client, 1);
 
 #if defined(WOLFHSM_CFG_TEST_POSIX)
     /* Allocate buffers using XMALLOC with heap hints for DMA */
@@ -487,10 +1110,10 @@ static int _benchAesGcmDma(whClientContext* client, whBenchOpContext* ctx,
 #endif
 
     /* initialize the aes struct */
-    ret = wc_AesInit(aes, NULL, WH_DEV_ID_DMA);
+    ret = wc_AesInit(aes, NULL, WH_CLIENT_DEVID(client));
     if (ret != 0) {
         WH_BENCH_PRINTF("Failed to wc_AesInit %d\n", ret);
-        return ret;
+        goto exit;
     }
 
     /* cache the key on the HSM */
@@ -612,6 +1235,8 @@ static int _benchAesGcm(whClientContext* client, whBenchOpContext* ctx, int id,
         WC_AES_BLOCK_SIZE;
     int i;
 
+    (void)wh_Client_SetDmaMode(client, 0);
+
 #if defined(WOLFHSM_CFG_BENCH_INIT_DATA_BUFFERS)
     /* Initialize the input buffer with something non-zero */
     memset(WH_BENCH_DATA_IN_BUFFER, 0xAA, inLen);
@@ -619,10 +1244,10 @@ static int _benchAesGcm(whClientContext* client, whBenchOpContext* ctx, int id,
 #endif
 
     /* initialize the aes struct */
-    ret = wc_AesInit(aes, NULL, WH_DEV_ID);
+    ret = wc_AesInit(aes, NULL, WH_CLIENT_DEVID(client));
     if (ret != 0) {
         WH_BENCH_PRINTF("Failed to wc_AesInit %d\n", ret);
-        return ret;
+        goto exit;
     }
 
     /* cache the key on the HSM */

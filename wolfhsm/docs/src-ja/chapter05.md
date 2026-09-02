@@ -88,7 +88,7 @@ whCommClientConfig commClientCfg[1] = {{
              .transport_cb      = transportMemClientCb,
              .transport_context = (void*)transportMemClientCtx,
              .transport_config  = (void*)transportMemCfg,
-             .client_id         = 123, /* 一意のクライアント識別子 */
+             .client_id         = 1, /* 一意のクライアント識別子。1-15（WOLFHSM_CFG_GLOBAL_KEYSなしでは0-15） */
 }};
 
 /* ステップ3: クライアント設定の割り当てと初期化 */
@@ -150,7 +150,7 @@ whCommClientConfig commClientCfg = {{
              .transport_cb      = posixTransportTcpCb,
              .transport_context = (void*)posixTransportTcpCtx,
              .transport_config  = (void*)posixTransportTcpCfg,
-             .client_id         = 123, /* 一意のクライアント識別子 */
+             .client_id         = 1, /* 一意のクライアント識別子。1-15（WOLFHSM_CFG_GLOBAL_KEYSなしでは0-15） */
 }};
 
 /* 以降のステップは同じ... */
@@ -300,6 +300,73 @@ wolfHSMのキャッシュスロットの数は`WOLFHSM_NUM_RAMKEYS`で設定さ�
 `wh_Client_KeyExport`は、鍵の内容をHSMからクライアントに読み出します。
 
 `wh_Client_KeyErase`は、指定された鍵をキャッシュから削除し、NVMからも消去します。
+
+## キャッシュされた鍵の公開鍵のみのエクスポート
+
+`wh_Client_KeyExport`は、キャッシュされている鍵のバイト列をそのまま返します。公開鍵ペアがキャッシュされている場合、秘密鍵もクライアント側に送信されてしまうため、クライアント側で公開鍵のみを必要とする用途（署名検証、証明書作成など）では、HSM内に鍵を保持するセキュリティ上の利点が失われます。
+
+wolfHSMはこの用途のために、キャッシュされた公開鍵ペアのキーIDを指定すると、サーバー側で公開鍵部分のみをDER形式で再生成し、クライアント側でwolfCryptの鍵オブジェクトにデシリアライズする専用のパスを提供します。秘密鍵はHSM内に残ります。
+
+アルゴリズムごとのヘルパー関数がトランスポート層をラップしています:
+
+```c
+int wh_Client_RsaExportPublicKey(whClientContext* ctx, whKeyId keyId,
+        RsaKey* key, uint32_t label_len, uint8_t* label);
+int wh_Client_EccExportPublicKey(whClientContext* ctx, whKeyId keyId,
+        ecc_key* key, uint16_t label_len, uint8_t* label);
+int wh_Client_Ed25519ExportPublicKey(whClientContext* ctx, whKeyId keyId,
+        ed25519_key* key, uint16_t label_len, uint8_t* label);
+int wh_Client_Curve25519ExportPublicKey(whClientContext* ctx, whKeyId keyId,
+        curve25519_key* key, uint16_t label_len, uint8_t* label);
+int wh_Client_MlDsaExportPublicKey(whClientContext* ctx, whKeyId keyId,
+        wc_MlDsaKey* key, uint16_t label_len, uint8_t* label);
+int wh_Client_MlKemExportPublicKey(whClientContext* ctx, whKeyId keyId,
+        MlKemKey* key, uint16_t label_len, uint8_t* label);
+```
+
+DERベースのヘルパーとは異なり、ML-KEMは公開鍵を生のワイヤフォーマットバイト列として送信します（サイズは`WC_ML_KEM_MAX_PUBLIC_KEY_SIZE`）。クライアント側のデシリアライザはサポートされているレベルを順に試行します。汎用APIである`wh_Client_KeyExportPublic[Dma]`を直接呼び出す場合は、対応するアルゴリズムセレクタ`WH_KEY_ALGO_MLKEM`を使用します。
+
+例: HSM上でRSAの鍵ペアを生成し秘密鍵を`NONEXPORTABLE`でマークしたうえで、クライアント側で公開鍵を取得し、HSMがキャッシュされた秘密鍵で生成した署名を検証する。
+
+```c
+whKeyId keyId = WH_KEYID_ERASED;
+RsaKey  pub;
+
+/* 1. HSM内で鍵ペアを生成。NONEXPORTABLEはフルエクスポートをブロックする。 */
+wh_Client_RsaMakeCacheKey(&clientCtx, 2048, 0x10001, &keyId,
+        WH_NVM_FLAGS_USAGE_SIGN | WH_NVM_FLAGS_USAGE_VERIFY |
+        WH_NVM_FLAGS_NONEXPORTABLE, 0, NULL);
+
+/* 2. 公開鍵のみを取得する。NONEXPORTABLEはこのパスをブロックしない。 */
+wc_InitRsaKey_ex(&pub, NULL, INVALID_DEVID);
+wh_Client_RsaExportPublicKey(&clientCtx, keyId, &pub, 0, NULL);
+/* pub.type == RSA_PUBLIC; クライアント側の検証に使用可能 */
+```
+
+### `WH_NVM_FLAGS_NONEXPORTABLE`との関係
+
+`NONEXPORTABLE`は`wh_Client_KeyExport`および各アルゴリズムのフルエクスポート関数をブロックしますが、公開鍵のみのエクスポートパスは**ブロックしません**。公開鍵は機密性を持たない情報であり、もし公開鍵の取り出しも禁止してしまうと、キャッシュされた鍵を外部での検証や鍵配送に使えなくなるためです。公開鍵の取り出しも禁止したい場合は、そもそも鍵を生成・インポートしないか、用途が終わった段階で`wh_Client_KeyErase`で削除してください。
+
+### DMAバリアント
+
+`WOLFHSM_CFG_DMA`が有効な場合、サーバーが公開鍵のDERをクライアント提供のバッファに直接DMAで書き込む並列APIが利用できます。これにより通信バッファ経由のコピーを回避できます。セマンティクス（`NONEXPORTABLE`の取り扱い、アルゴリズムセレクタ、エラー処理）は非DMAパスと同一です。
+
+```c
+int wh_Client_KeyExportPublicDma(whClientContext* c, whKeyId keyId,
+        uint16_t algo, const void* keyAddr, uint16_t keySz,
+        uint8_t* label, uint16_t labelSz, uint16_t* outSz);
+
+int wh_Client_MlDsaExportPublicKeyDma(whClientContext* ctx, whKeyId keyId,
+        wc_MlDsaKey* key, uint16_t label_len, uint8_t* label);
+int wh_Client_MlKemExportPublicKeyDma(whClientContext* ctx, whKeyId keyId,
+        MlKemKey* key, uint16_t label_len, uint8_t* label);
+```
+
+`wh_Client_KeyExportPublicDma`は汎用トランスポートで、呼び出し側は生の公開鍵DERを受け取って自身でデシリアライズします。`wh_Client_MlDsaExportPublicKeyDma`は既存の`wh_Client_MlDsaExportKeyDma`に対応するML-DSA専用ヘルパーで、ML-DSAの大きな公開鍵DERを通信バッファにコピーせずに済ませたい場合に使用できます。
+
+### ワイヤプロトコル
+
+公開鍵のみのエクスポートは、専用のキーストアアクション`WH_KEY_EXPORT_PUBLIC`および`WH_KEY_EXPORT_PUBLIC_DMA`を使用します。キャッシュされた鍵は不透明なDERバイト列として保存されているため、サーバー側でどのように解釈すべきかをリクエストごとにアルゴリズムセレクタ（`wolfhsm/wh_common.h`の`WH_KEY_ALGO_*`）で指定します。独自トランスポートを実装する場合は、`WH_KEY_EXPORT`/`WH_KEY_EXPORT_DMA`と同様にこれらのアクションもルーティングしてください。
 
 ## 暗号操作
 

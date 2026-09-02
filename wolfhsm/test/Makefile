@@ -26,8 +26,14 @@ INC =	-I$(PROJECT_DIR) \
 # POSIX requires C source be defined before any header
 DEF += -D_POSIX_C_SOURCE=200809L
 
-# Library configuration defines for user-supplied settings
-DEF += -DWOLFSSL_USER_SETTINGS -DWOLFHSM_CFG
+# Library configuration defines for user-supplied settings.
+# When linking against an installed wolfSSL (WOLFSSL_LIB=1), skip
+# WOLFSSL_USER_SETTINGS so the installed library's compiled-in options.h
+# is used instead of the in-tree user_settings.h.
+DEF += -DWOLFHSM_CFG
+ifneq ($(WOLFSSL_LIB),1)
+DEF += -DWOLFSSL_USER_SETTINGS
+endif
 
 # Ensure this build uses POSIX test features
 DEF += -DWOLFHSM_CFG_TEST_POSIX
@@ -36,9 +42,11 @@ DEF += -DWOLFHSM_CFG_TEST_POSIX
 ARCHFLAGS ?=
 
 # Enable extra C compiler warnings
-CFLAGS_EXTRA = -Werror -Wall -Wextra
+CFLAGS_EXTRA = -Werror -Wall -Wextra -Wpointer-arith
 # Place functions / data into separate sections to allow unused code removal
 CFLAGS_EXTRA += -ffunction-sections -fdata-sections
+# Auto-generate header dependency files (.d) alongside object files
+CFLAGS_EXTRA += -MMD -MP
 
 # C standard to use (default to c90 if not specified)
 CSTD 		?= -std=c90
@@ -134,9 +142,44 @@ ifeq ($(DMA),1)
 	DEF += -DWOLFHSM_CFG_DMA
 endif
 
+# Enable CRC16 integrity checking in the NVM flash backend
+ifeq ($(NVM_FLASH_CRC),1)
+	DEF += -DWOLFHSM_CFG_NVM_FLASH_CRC16
+endif
+
+# Build LMS/XMSS in verify-only mode (omits private-key, sign, and keygen
+# paths). May be combined to exercise the mixed (one verify-only) case.
+ifeq ($(LMS_VERIFY_ONLY),1)
+	DEF += -DWOLFSSL_LMS_VERIFY_ONLY
+endif
+
+ifeq ($(XMSS_VERIFY_ONLY),1)
+	DEF += -DWOLFSSL_XMSS_VERIFY_ONLY
+endif
+
+ifeq ($(MLDSA_VERIFY_ONLY),1)
+	DEF += -DWOLFSSL_MLDSA_VERIFY_ONLY
+endif
+
+ifneq ($(KEYCACHE_BIG_BUFSIZE),)
+	DEF += -DWOLFHSM_CFG_SERVER_KEYCACHE_BIG_BUFSIZE=$(KEYCACHE_BIG_BUFSIZE)
+endif
+
 # Support a SHE-capable build
 ifeq ($(SHE),1)
 	DEF += -DWOLFHSM_CFG_SHE_EXTENSION
+endif
+
+# Share all SHE key slots across clients (global SHE device view). Implies
+# SHE=1. WOLFHSM_CFG_GLOBAL_KEYS comes from the test config.
+ifeq ($(SHE_GLOBAL),1)
+	DEF += -DWOLFHSM_CFG_SHE_EXTENSION
+	DEF += -DWOLFHSM_CFG_SHE_GLOBAL_KEYS
+endif
+
+# Enable per-client crypto affinity (HW/SW devId selection) and its unit test
+ifeq ($(CRYPTO_AFFINITY),1)
+	DEF += -DWOLFHSM_CFG_CRYPTO_AFFINITY
 endif
 
 # Support a TLS-capable build
@@ -150,6 +193,23 @@ ifeq ($(STRESS),1)
         $(error Stress test requires building with THREADSAFE=1)
     endif
 	DEF += -DWOLFHSM_CFG_TEST_STRESS
+endif
+
+# Support an authentication-capable build
+ifeq ($(AUTH),1)
+	DEF += -DWOLFHSM_CFG_ENABLE_AUTHENTICATION
+endif
+
+# Support trusted-cert verify-result cache
+ifeq ($(CERT_VERIFY_CACHE),1)
+	DEF += -DWOLFHSM_CFG_CERTIFICATE_VERIFY_CACHE
+endif
+
+# Use the cross-client (global) variant of the trusted-cert verify cache.
+# Implies CERT_VERIFY_CACHE.
+ifeq ($(CERT_VERIFY_CACHE_GLOBAL),1)
+	DEF += -DWOLFHSM_CFG_CERTIFICATE_VERIFY_CACHE
+	DEF += -DWOLFHSM_CFG_CERTIFICATE_VERIFY_CACHE_GLOBAL
 endif
 
 ## Project defines
@@ -175,11 +235,23 @@ endif
 SRC_ASM +=
 
 ifneq ($(NOCRYPTO),1)
+ifeq ($(WOLFSSL_LIB),1)
+# Link against an installed wolfSSL shared/static library instead of
+# compiling wolfSSL/wolfCrypt sources. Set WOLFSSL_LIBDIR for non-default
+# install paths. NO_INLINE keeps wolfSSL's headers C90-clean (the
+# in-tree user_settings.h normally provides this).
+LIBS += -lwolfssl
+DEF += -DNO_INLINE
+ifneq ($(WOLFSSL_LIBDIR),)
+LDFLAGS += -L$(WOLFSSL_LIBDIR)
+endif
+else
 # wolfCrypt source files
 SRC_C +=  $(wildcard $(WOLFSSL_DIR)/wolfcrypt/src/*.c)
 
 # wolfSSL source files
 SRC_C +=  $(wildcard $(WOLFSSL_DIR)/src/*.c)
+endif
 
 ifeq ($(TESTWOLFCRYPT),1)
 
@@ -204,7 +276,9 @@ ifeq ($(TESTWOLFCRYPT),1)
     # Set default TESTWOLFCRYPT_DEVID if not defined by the user
     TESTWOLFCRYPT_DEVID ?= $(TESTWOLFCRYPT_DEFAULT_DEVID)
 
-    # Set the defines for WC_USE_DEVID
+    # Set the defines for WC_USE_DEVID. The wolfCrypt test suite drives the
+    # HSM through the always-registered global devIds (TESTWOLFCRYPT_DEVID
+    # defaults to WH_DEV_ID; TESTWOLFCRYPT_DMA uses WH_DEV_ID_DMA).
     DEF += -DWC_USE_DEVID=$(TESTWOLFCRYPT_DEVID)
 
 	# wolfCrypt test source files
@@ -237,7 +311,7 @@ vpath %.s $(dir $(SRC_ASM))
 
 ## Makefile Targets
 
-.PHONY: build_app build_hex build_static clean run coverage
+.PHONY: build_app build_hex build_static clean run coverage coverage-json
 
 build_app: $(BUILD_DIR) $(BUILD_DIR)/$(BIN).elf
 	@echo Build complete.
@@ -270,12 +344,20 @@ $(BUILD_DIR)/%.o: %.s
 	@echo "Compiling ASM file: $(notdir $<)"
 	$(CMD_ECHO) $(AS) $(ASFLAGS) $(DEF) $(INC) -c -o $@ $<
 
-# Add additional flag here to avoid pragma
-$(BUILD_DIR)/wh_test_check_struct_padding.o: CFLAGS+=-Wpadded -DWOLFHSM_CFG_NO_CRYPTO
+# Wire-format struct-padding audit. -Wpadded turns spurious padding into a
+# build error. WH_PADDING_CHECK is an internal sentinel honored by
+# wh_settings.h that suppresses external dependencies (wolfSSL etc.) so the
+# audit doesn't drag in third-party source whose layout could perturb the
+# result. Distinct from WOLFHSM_CFG_NO_CRYPTO so it doesn't disable user
+# features (e.g. the cert verify cache).
+$(BUILD_DIR)/wh_test_check_struct_padding.o: CFLAGS+=-Wpadded -DWH_PADDING_CHECK
 
 $(BUILD_DIR)/%.o: %.c
 	@echo "Compiling C file: $(notdir $<)"
 	$(CMD_ECHO) $(CC) $(CFLAGS) $(DEF) $(INC) -c -o $@ $<
+
+# Include auto-generated dependency files (if they exist)
+-include $(OBJS_C:.o=.d)
 
 $(BUILD_DIR)/$(BIN).elf: $(OBJS_ASM) $(OBJS_C)
 	@echo "Linking ELF binary: $(notdir $@)"
@@ -292,17 +374,15 @@ clean:
 			$(BUILD_DIR)/*.hex \
 			$(BUILD_DIR)/*.map \
 			$(BUILD_DIR)/*.o \
+			$(BUILD_DIR)/*.d \
 			$(BUILD_DIR)/*.a \
 			$(BUILD_DIR)/*.sym \
 			$(BUILD_DIR)/*.disasm \
 			$(BUILD_DIR)/*.gcda \
 			$(BUILD_DIR)/*.gcno
 
-# No prereq's here to stop from rebuilding with different options
-run:
-ifeq (,$(wildcard $(BUILD_DIR)/$(BIN).elf))
-	$(error $(BUILD_DIR)/$(BIN).elf not found.  Try: make)
-else
+# Rebuild if sources or flags changed before running
+run: build_app
 ifeq ($(TSAN),1)
 	# TSAN options:
 	# - fail fast on first data race detected
@@ -311,7 +391,6 @@ ifeq ($(TSAN),1)
 	TSAN_OPTIONS="halt_on_error=1:exitcode=66:suppressions=$(PROJECT_DIR)/tsan.supp" $(BUILD_DIR)/$(BIN).elf
 else
 	$(BUILD_DIR)/$(BIN).elf
-endif
 endif
 
 # Coverage target: build with coverage, run tests, and generate report
@@ -328,13 +407,38 @@ coverage:
 	$(BUILD_DIR)/$(BIN).elf
 	@echo "Generating coverage report..."
 	mkdir -p ../coverage && gcovr Build \
+		--gcov-ignore-parse-errors="negative_hits.warn" \
 		--root .. \
 		--gcov-executable gcov \
+		--gcov-ignore-parse-errors=negative_hits.warn_once_per_file \
+		--gcov-ignore-parse-errors=suspicious_hits.warn_once_per_file \
 		--filter '\.\./src/.*' \
 		--filter '\.\./wolfhsm/.*' \
 		--html-details ../coverage/index.html \
 		--print-summary
 	@echo "Coverage report generated at ../coverage/index.html"
+
+# Coverage tracefile target: build with coverage, run tests, emit JSON tracefile
+# to $(OUT). Designed for CI matrix runs where multiple configs each emit a
+# tracefile and a downstream step merges them with `gcovr --add-tracefile`.
+coverage-json:
+	@if [ -z "$(OUT)" ]; then \
+		echo "Error: must set OUT=path/to/tracefile.json"; \
+		exit 1; \
+	fi
+	@echo "Building with coverage enabled..."
+	$(MAKE) clean
+	$(MAKE) COVERAGE=1 build_app
+	@echo "Running tests..."
+	$(BUILD_DIR)/$(BIN).elf
+	@echo "Generating JSON tracefile at $(OUT)..."
+	mkdir -p $(dir $(OUT)) && gcovr Build \
+		--gcov-ignore-parse-errors=negative_hits.warn_once_per_file \
+		--gcov-ignore-parse-errors=suspicious_hits.warn_once_per_file \
+		--root .. \
+		--filter '\.\./src/.*' \
+		--filter '\.\./wolfhsm/.*' \
+		--json $(OUT)
 
 # Prevent make from trying to build these as targets
 %:

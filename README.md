@@ -10,7 +10,7 @@ license file included in the root of this repository:
 [LICENSE\_WOLFSSL\_MICROCHIP\_v12052025.txt](LICENSE_WOLFSSL_MICROCHIP_v12052025.txt)
 
 This repository contains git tags which match the wolfHSM version mentioned in
-their name. For example, 'v1.4.0-commercial' is the wolfHSM 1.4.0 commercial
+their name. For example, 'v1.5.0-commercial' is the wolfHSM 1.5.0 commercial
 release.
 
 For a description and details on the wolfHSM library, please reference the

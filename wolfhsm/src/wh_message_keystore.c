@@ -50,6 +50,38 @@ int wh_MessageKeystore_TranslateCacheResponse(
     return 0;
 }
 
+/* Key Cache Random Request translation */
+int wh_MessageKeystore_TranslateCacheRandomRequest(
+    uint16_t magic, const whMessageKeystore_CacheRandomRequest* src,
+    whMessageKeystore_CacheRandomRequest* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    WH_T32(magic, dest, src, flags);
+    WH_T32(magic, dest, src, labelSz);
+    WH_T16(magic, dest, src, sz);
+    WH_T16(magic, dest, src, id);
+    /* Label is just a byte array, no translation needed */
+    if (src != dest) {
+        memcpy(dest->label, src->label, WH_NVM_LABEL_LEN);
+    }
+    return 0;
+}
+
+/* Key Cache Random Response translation */
+int wh_MessageKeystore_TranslateCacheRandomResponse(
+    uint16_t magic, const whMessageKeystore_CacheRandomResponse* src,
+    whMessageKeystore_CacheRandomResponse* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    WH_T32(magic, dest, src, rc);
+    WH_T16(magic, dest, src, id);
+    return 0;
+}
+
 /* Key Evict Request translation */
 int wh_MessageKeystore_TranslateEvictRequest(
     uint16_t magic, const whMessageKeystore_EvictRequest* src,
@@ -116,6 +148,36 @@ int wh_MessageKeystore_TranslateExportRequest(
 int wh_MessageKeystore_TranslateExportResponse(
     uint16_t magic, const whMessageKeystore_ExportResponse* src,
     whMessageKeystore_ExportResponse* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    WH_T32(magic, dest, src, rc);
+    WH_T32(magic, dest, src, len);
+    /* Label is just a byte array, no translation needed */
+    if (src != dest) {
+        memcpy(dest->label, src->label, WH_NVM_LABEL_LEN);
+    }
+    return 0;
+}
+
+/* Key Export Public Request translation */
+int wh_MessageKeystore_TranslateExportPublicRequest(
+    uint16_t magic, const whMessageKeystore_ExportPublicRequest* src,
+    whMessageKeystore_ExportPublicRequest* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    WH_T16(magic, dest, src, id);
+    WH_T16(magic, dest, src, algo);
+    return 0;
+}
+
+/* Key Export Public Response translation */
+int wh_MessageKeystore_TranslateExportPublicResponse(
+    uint16_t magic, const whMessageKeystore_ExportPublicResponse* src,
+    whMessageKeystore_ExportPublicResponse* dest)
 {
     if ((src == NULL) || (dest == NULL)) {
         return WH_ERROR_BADARGS;
@@ -251,6 +313,40 @@ int wh_MessageKeystore_TranslateExportDmaResponse(
     return 0;
 }
 
+/* Key Export Public DMA Request translation */
+int wh_MessageKeystore_TranslateExportPublicDmaRequest(
+    uint16_t magic, const whMessageKeystore_ExportPublicDmaRequest* src,
+    whMessageKeystore_ExportPublicDmaRequest* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    WH_T64(magic, dest, src, key.addr);
+    WH_T64(magic, dest, src, key.sz);
+    WH_T16(magic, dest, src, id);
+    WH_T16(magic, dest, src, algo);
+    return 0;
+}
+
+/* Key Export Public DMA Response translation */
+int wh_MessageKeystore_TranslateExportPublicDmaResponse(
+    uint16_t magic, const whMessageKeystore_ExportPublicDmaResponse* src,
+    whMessageKeystore_ExportPublicDmaResponse* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    WH_T32(magic, dest, src, rc);
+    WH_T64(magic, dest, src, dmaAddrStatus.badAddr.addr);
+    WH_T64(magic, dest, src, dmaAddrStatus.badAddr.sz);
+    WH_T32(magic, dest, src, len);
+    /* Label is just a byte array, no translation needed */
+    if (src != dest) {
+        memcpy(dest->label, src->label, WH_NVM_LABEL_LEN);
+    }
+    return 0;
+}
+
 #endif /* WOLFHSM_CFG_DMA */
 
 /* Key Wrap Request translation */
@@ -271,6 +367,35 @@ int wh_MessageKeystore_TranslateKeyWrapRequest(
 int wh_MessageKeystore_TranslateKeyWrapResponse(
     uint16_t magic, const whMessageKeystore_KeyWrapResponse* src,
     whMessageKeystore_KeyWrapResponse* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    WH_T32(magic, dest, src, rc);
+    WH_T16(magic, dest, src, wrappedKeySz);
+    WH_T16(magic, dest, src, cipherType);
+    return 0;
+}
+
+/* Wrap-and-export (by id) Request translation */
+int wh_MessageKeystore_TranslateKeyWrapExportRequest(
+    uint16_t magic, const whMessageKeystore_KeyWrapExportRequest* src,
+    whMessageKeystore_KeyWrapExportRequest* dest)
+{
+    if ((src == NULL) || (dest == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+    WH_T16(magic, dest, src, keyId);
+    WH_T16(magic, dest, src, keyType);
+    WH_T16(magic, dest, src, serverKeyId);
+    WH_T16(magic, dest, src, cipherType);
+    return 0;
+}
+
+/* Wrap-and-export (by id) Response translation */
+int wh_MessageKeystore_TranslateKeyWrapExportResponse(
+    uint16_t magic, const whMessageKeystore_KeyWrapExportResponse* src,
+    whMessageKeystore_KeyWrapExportResponse* dest)
 {
     if ((src == NULL) || (dest == NULL)) {
         return WH_ERROR_BADARGS;

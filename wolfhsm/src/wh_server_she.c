@@ -34,6 +34,7 @@
 #include "wolfssl/wolfcrypt/wc_port.h"
 #include "wolfssl/wolfcrypt/aes.h"
 #include "wolfssl/wolfcrypt/cmac.h"
+#include "wolfssl/wolfcrypt/misc.h"
 #include "wolfhsm/wh_server_keystore.h"
 #endif /* !WOLFHSM_CFG_NO_CRYPTO */
 
@@ -115,7 +116,14 @@ static int _GenerateMac(whServerContext* server, uint16_t magic,
 static int _VerifyMac(whServerContext* server, uint16_t magic,
                       uint16_t req_size, const void* req_packet,
                       uint16_t* out_resp_size, void* resp_packet);
+static int _GetId(whServerContext* server, uint16_t magic, uint16_t req_size,
+                  const void* req_packet, uint16_t* out_resp_size,
+                  void* resp_packet);
+static uint8_t _BuildSreg(whServerContext* server);
 static int _TranslateSheReturnCode(int ret);
+static int _GetUid(whServerContext* server, uint8_t* outUid);
+static int _StoreUid(whServerContext* server, const uint8_t* uid);
+static int _UidIsProvisioned(whServerContext* server);
 static int _ReportInvalidSheState(whServerContext* server, uint16_t magic,
                                   uint16_t action, uint16_t req_size,
                                   const void* req_packet,
@@ -149,6 +157,65 @@ static int _TranslateSheReturnCode(int ret)
     return ret;
 }
 
+/* Reads the UID into outUid. Returns WH_ERROR_NOTFOUND if unprovisioned. */
+static int _GetUid(whServerContext* server, uint8_t* outUid)
+{
+    whServerSheContext* she = server->she;
+    int                 ret;
+
+    if (she->getUidCb != NULL) {
+        ret = she->getUidCb(she->uidCtx, outUid);
+        if (ret != 0) {
+            memset(outUid, 0, WH_SHE_UID_SZ);
+        }
+        return ret;
+    }
+
+    if (she->uidSet == 0) {
+        memset(outUid, 0, WH_SHE_UID_SZ);
+        return WH_ERROR_NOTFOUND;
+    }
+    memcpy(outUid, she->uid, WH_SHE_UID_SZ);
+    return 0;
+}
+
+/* Stores a UID. Returns WH_ERROR_NOTIMPL if the UID is read-only. */
+static int _StoreUid(whServerContext* server, const uint8_t* uid)
+{
+    whServerSheContext* she = server->she;
+
+    if (she->getUidCb != NULL) {
+        if (she->setUidCb == NULL) {
+            return WH_ERROR_NOTIMPL;
+        }
+        return she->setUidCb(she->uidCtx, uid);
+    }
+
+    memcpy(she->uid, uid, WH_SHE_UID_SZ);
+    she->uidSet = 1;
+    return 0;
+}
+
+/* Returns 1 if a UID is provisioned, 0 if not, or a negative error. */
+static int _UidIsProvisioned(whServerContext* server)
+{
+    int ret;
+
+    if (server->she->getUidCb == NULL) {
+        return (server->she->uidSet != 0) ? 1 : 0;
+    }
+
+    /* NULL out buffer probes for the UID without reading it out */
+    ret = server->she->getUidCb(server->she->uidCtx, NULL);
+    if (ret == 0) {
+        return 1;
+    }
+    if (ret == WH_ERROR_NOTFOUND) {
+        return 0;
+    }
+    return ret;
+}
+
 /* kdf function based on the Miyaguchi-Preneel one-way compression function */
 static int _AesMp16(whServerContext* server, uint8_t* in, word32 inSz,
                     uint8_t* out)
@@ -157,8 +224,8 @@ static int _AesMp16(whServerContext* server, uint8_t* in, word32 inSz,
     if (server == NULL || server->she == NULL) {
         return WH_ERROR_BADARGS;
     }
-    return wh_She_AesMp16_ex(server->she->sheAes, NULL, server->crypto->devId,
-                             in, inSz, out);
+    return wh_She_AesMp16_ex(server->she->sheAes, NULL, server->devId, in, inSz,
+                             out);
 }
 
 /* AuthID is the 4 rightmost bits of messageOne */
@@ -184,27 +251,42 @@ static int _SetUid(whServerContext* server, uint16_t magic, uint16_t req_size,
                    const void* req_packet, uint16_t* out_resp_size,
                    void* resp_packet)
 {
-    (void)req_size;
-    (void)out_resp_size;
-
     int                         ret = WH_SHE_ERC_NO_ERROR;
-    whMessageShe_SetUidRequest  req;
-    whMessageShe_SetUidResponse resp;
+    whMessageShe_SetUidRequest  req = {0};
+    whMessageShe_SetUidResponse resp = {0};
 
-    (void)wh_MessageShe_TranslateSetUidRequest(
-        magic, (whMessageShe_SetUidRequest*)req_packet, &req);
-
-
-    if (server->she->uidSet == 1) {
-        ret = WH_SHE_ERC_SEQUENCE_ERROR;
+    if (req_size < sizeof(req)) {
+        ret = WH_ERROR_BUFFER_SIZE;
     }
+
+    if (ret == 0) {
+        ret = wh_MessageShe_TranslateSetUidRequest(
+            magic, (whMessageShe_SetUidRequest*)req_packet, &req);
+    }
+
+    if (ret == 0) {
+        int provisioned = _UidIsProvisioned(server);
+        if (provisioned < 0) {
+            ret = WH_SHE_ERC_MEMORY_FAILURE;
+        }
+        else if (provisioned != 0) {
+            ret = WH_SHE_ERC_SEQUENCE_ERROR;
+        }
+    }
+
     if (ret == WH_SHE_ERC_NO_ERROR) {
-        memcpy(server->she->uid, req.uid, sizeof(req.uid));
-        server->she->uidSet = 1;
+        ret = _StoreUid(server, req.uid);
+        if (ret == WH_ERROR_NOTIMPL) {
+            ret = WH_SHE_ERC_WRITE_PROTECTED;
+        }
+        else if (ret != 0) {
+            ret = WH_SHE_ERC_MEMORY_FAILURE;
+        }
     }
 
-    resp.rc = ret;
+    resp.rc = _TranslateSheReturnCode(ret);
     (void)wh_MessageShe_TranslateSetUidResponse(magic, &resp, resp_packet);
+    *out_resp_size = sizeof(resp);
 
     return ret;
 }
@@ -213,18 +295,22 @@ static int _SecureBootInit(whServerContext* server, uint16_t magic,
                            uint16_t req_size, const void* req_packet,
                            uint16_t* out_resp_size, void* resp_packet)
 {
-    (void)req_size;
-
     int                                 ret = 0;
     uint32_t                            keySz;
     uint8_t                             macKey[WH_SHE_KEY_SZ];
-    whMessageShe_SecureBootInitRequest  req;
-    whMessageShe_SecureBootInitResponse resp;
+    whMessageShe_SecureBootInitRequest  req = {0};
+    whMessageShe_SecureBootInitResponse resp = {0};
 
-    (void)wh_MessageShe_TranslateSecureBootInitRequest(magic, req_packet, &req);
+    if (req_size < sizeof(req)) {
+        ret = WH_ERROR_BUFFER_SIZE;
+    }
+    if (ret == 0) {
+        ret = wh_MessageShe_TranslateSecureBootInitRequest(magic, req_packet,
+                                                           &req);
+    }
 
     /* if we aren't looking for init return error */
-    if (server->she->sbState != WH_SHE_SB_INIT) {
+    if ((ret == 0) && (server->she->sbState != WH_SHE_SB_INIT)) {
         ret = WH_SHE_ERC_SEQUENCE_ERROR;
     }
     if (ret == 0) {
@@ -232,11 +318,13 @@ static int _SecureBootInit(whServerContext* server, uint16_t magic,
         server->she->blSize = req.sz;
         /* check if the boot mac key is empty */
         keySz = sizeof(macKey);
-        ret   = wh_Server_KeystoreReadKey(server,
-                                          WH_MAKE_KEYID(WH_KEYTYPE_SHE,
-                                                        server->comm->client_id,
-                                                        WH_SHE_BOOT_MAC_KEY_ID),
-                                          NULL, macKey, &keySz);
+        ret   = wh_Server_KeystoreReadKey(
+            server,
+            WH_SHE_MAKE_KEYID(server->comm->client_id, WH_SHE_BOOT_MAC_KEY_ID),
+            NULL, macKey, &keySz);
+        if (ret == 0 && keySz != WH_SHE_KEY_SZ) {
+            ret = WH_SHE_ERC_KEY_INVALID;
+        }
         /* if the key wasn't found */
         if (ret != 0) {
             /* return ERC_NO_SECURE_BOOT */
@@ -253,7 +341,7 @@ static int _SecureBootInit(whServerContext* server, uint16_t magic,
      * expected digest so meta->len will be too long */
     if (ret == 0) {
         ret = wc_InitCmac_ex(server->she->sheCmac, macKey, WH_SHE_KEY_SZ,
-                             WC_CMAC_AES, NULL, NULL, server->crypto->devId);
+                             WC_CMAC_AES, NULL, NULL, server->devId);
     }
     /* hash 12 zeros */
     if (ret == 0) {
@@ -290,23 +378,33 @@ static int _SecureBootUpdate(whServerContext* server, uint16_t magic,
                              uint16_t req_size, const void* req_packet,
                              uint16_t* out_resp_size, void* resp_packet)
 {
-    (void)req_size;
-
     int                                   ret = 0;
     uint8_t*                              in;
-    whMessageShe_SecureBootUpdateRequest  req;
-    whMessageShe_SecureBootUpdateResponse resp;
+    whMessageShe_SecureBootUpdateRequest  req = {0};
+    whMessageShe_SecureBootUpdateResponse resp = {0};
 
-    (void)wh_MessageShe_TranslateSecureBootUpdateRequest(magic, req_packet,
-                                                         &req);
+    if (req_size < sizeof(req)) {
+        ret = WH_ERROR_BUFFER_SIZE;
+    }
+    if (ret == 0) {
+        ret = wh_MessageShe_TranslateSecureBootUpdateRequest(magic, req_packet,
+                                                             &req);
+    }
 
     /* if we aren't looking for update return error */
-    if (server->she->sbState != WH_SHE_SB_UPDATE) {
+    if ((ret == 0) && (server->she->sbState != WH_SHE_SB_UPDATE)) {
         ret = WH_SHE_ERC_SEQUENCE_ERROR;
     }
     if (ret == 0) {
         /* the bootloader chunk is after the fixed fields */
         in = (uint8_t*)req_packet + sizeof(req);
+        /* Guard against 32-bit size_t overflow: check req.sz alone first */
+        if (req.sz > WOLFHSM_CFG_COMM_DATA_LEN ||
+            req_size < (sizeof(req) + req.sz)) {
+            ret = WH_ERROR_BUFFER_SIZE;
+        }
+    }
+    if (ret == 0) {
         /* increment blSizeReceived */
         server->she->blSizeReceived += req.sz;
         /* check that we didn't exceed the expected bootloader size */
@@ -342,7 +440,6 @@ static int _SecureBootFinish(whServerContext* server, uint16_t magic,
                              uint16_t req_size, const void* req_packet,
                              uint16_t* out_resp_size, void* resp_packet)
 {
-    (void)req_size;
     (void)req_packet;
 
     int      ret = 0;
@@ -351,10 +448,14 @@ static int _SecureBootFinish(whServerContext* server, uint16_t magic,
     uint8_t  cmacOutput[AES_BLOCK_SIZE];
     uint8_t  macDigest[WH_SHE_KEY_SZ];
 
-    whMessageShe_SecureBootFinishResponse resp;
+    whMessageShe_SecureBootFinishResponse resp = {0};
+
+    if (req_size != 0) {
+        ret = WH_ERROR_BUFFER_SIZE;
+    }
 
     /* if we aren't looking for finish return error */
-    if (server->she->sbState != WH_SHE_SB_FINISH) {
+    if ((ret == 0) && (server->she->sbState != WH_SHE_SB_FINISH)) {
         ret = WH_SHE_ERC_SEQUENCE_ERROR;
     }
     /* call final */
@@ -365,18 +466,16 @@ static int _SecureBootFinish(whServerContext* server, uint16_t magic,
     /* load the cmac to check */
     if (ret == 0) {
         keySz = sizeof(macDigest);
-        ret   = wh_Server_KeystoreReadKey(server,
-                                          WH_MAKE_KEYID(WH_KEYTYPE_SHE,
-                                                        server->comm->client_id,
-                                                        WH_SHE_BOOT_MAC),
-                                          NULL, macDigest, &keySz);
+        ret   = wh_Server_KeystoreReadKey(
+            server, WH_SHE_MAKE_KEYID(server->comm->client_id, WH_SHE_BOOT_MAC),
+            NULL, macDigest, &keySz);
         if (ret != 0) {
             ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
         }
     }
     if (ret == 0) {
         /* compare and set either success or failure */
-        ret = memcmp(cmacOutput, macDigest, field);
+        ret = wh_Utils_ConstantCompare(cmacOutput, macDigest, field);
         if (ret == 0) {
             server->she->sbState = WH_SHE_SB_SUCCESS;
             resp.status          = WH_SHE_ERC_NO_ERROR;
@@ -393,61 +492,76 @@ static int _SecureBootFinish(whServerContext* server, uint16_t magic,
                                                           resp_packet);
     *out_resp_size = sizeof(resp);
 
+    wh_Utils_ForceZero(cmacOutput, sizeof(cmacOutput));
+    wh_Utils_ForceZero(macDigest, sizeof(macDigest));
+
     return ret;
+}
+
+/* Compose the 8-bit SHE status register (SREG) from the current server state.
+ * TODO do we care about all the sreg fields? */
+static uint8_t _BuildSreg(whServerContext* server)
+{
+    uint8_t sreg = 0;
+
+    /* SECURE_BOOT */
+    if (server->she->cmacKeyFound) {
+        sreg |= WH_SHE_SREG_SECURE_BOOT;
+    }
+    /* BOOT_FINISHED */
+    if (server->she->sbState == WH_SHE_SB_SUCCESS ||
+        server->she->sbState == WH_SHE_SB_FAILURE) {
+        sreg |= WH_SHE_SREG_BOOT_FINISHED;
+    }
+    /* BOOT_OK */
+    if (server->she->sbState == WH_SHE_SB_SUCCESS) {
+        sreg |= WH_SHE_SREG_BOOT_OK;
+    }
+    /* RND_INIT */
+    if (server->she->rndInited == 1) {
+        sreg |= WH_SHE_SREG_RND_INIT;
+    }
+
+    return sreg;
 }
 
 static int _GetStatus(whServerContext* server, uint16_t magic,
                       uint16_t req_size, const void* req_packet,
                       uint16_t* out_resp_size, void* resp_packet)
 {
-    (void)req_size;
+    int ret = 0;
     (void)req_packet;
 
-    whMessageShe_GetStatusResponse resp;
+    whMessageShe_GetStatusResponse resp = {0};
 
-    /* TODO do we care about all the sreg fields? */
-    resp.sreg = 0;
-    /* SECURE_BOOT */
-    if (server->she->cmacKeyFound) {
-        resp.sreg |= WH_SHE_SREG_SECURE_BOOT;
+    if (req_size > 0) {
+        ret = WH_ERROR_BUFFER_SIZE;
     }
 
-    /* BOOT_FINISHED */
-    if (server->she->sbState == WH_SHE_SB_SUCCESS ||
-        server->she->sbState == WH_SHE_SB_FAILURE) {
-        resp.sreg |= WH_SHE_SREG_BOOT_FINISHED;
-    }
-    /* BOOT_OK */
-    if (server->she->sbState == WH_SHE_SB_SUCCESS) {
-        resp.sreg |= WH_SHE_SREG_BOOT_OK;
-    }
-    /* RND_INIT */
-    if (server->she->rndInited == 1) {
-        resp.sreg |= WH_SHE_SREG_RND_INIT;
+    if (ret == 0) {
+        resp.sreg = _BuildSreg(server);
     }
 
     *out_resp_size = sizeof(resp);
-    resp.rc        = WH_SHE_ERC_NO_ERROR;
+    resp.rc        = _TranslateSheReturnCode(ret);
     (void)wh_MessageShe_TranslateGetStatusResponse(magic, &resp, resp_packet);
 
-    return 0;
+    return ret;
 }
 
 static int _LoadKey(whServerContext* server, uint16_t magic, uint16_t req_size,
                     const void* req_packet, uint16_t* out_resp_size,
                     void* resp_packet)
 {
-    (void)req_size;
-    (void)req_packet;
-
-    int           ret;
+    int           ret = 0;
     int           keyRet = 0;
     uint32_t      keySz;
     uint32_t      field;
     uint8_t       kdfInput[WH_SHE_KEY_SZ * 2];
     uint8_t       cmacOutput[AES_BLOCK_SIZE];
     uint8_t       tmpKey[WH_SHE_KEY_SZ];
-    whNvmMetadata meta[1] = {0};
+    uint8_t       uid[WH_SHE_UID_SZ];
+    whNvmMetadata meta[1]        = {0};
     uint32_t      she_meta_count = 0;
     uint32_t      she_meta_flags = 0;
     uint32_t      msg_counter_val;
@@ -458,16 +572,28 @@ static int _LoadKey(whServerContext* server, uint16_t magic, uint16_t req_size,
     uint8_t counter_buffer[WH_SHE_KEY_SZ] = {0};
 
     /* translate the request */
-    (void)wh_MessageShe_TranslateLoadKeyRequest(magic, req_packet, &req);
-
+    if (req_size < sizeof(req)) {
+        ret = WH_ERROR_BUFFER_SIZE;
+    }
+    if (ret == 0) {
+        ret = wh_MessageShe_TranslateLoadKeyRequest(magic, req_packet, &req);
+    }
 
     /* read the auth key by AuthID */
-    keySz = sizeof(kdfInput);
-    ret   = wh_Server_KeystoreReadKey(server,
-                                      WH_MAKE_KEYID(WH_KEYTYPE_SHE,
-                                                    server->comm->client_id,
-                                                    _PopAuthId(req.messageOne)),
-                                      NULL, kdfInput, &keySz);
+    if (ret == 0) {
+        keySz = WH_SHE_KEY_SZ;
+        ret   = wh_Server_KeystoreReadKey(
+            server,
+            WH_SHE_MAKE_KEYID(server->comm->client_id,
+                              _PopAuthId(req.messageOne)),
+            NULL, kdfInput, &keySz);
+        /* a slot that doesn't hold exactly WH_SHE_KEY_SZ bytes is not a
+         * usable auth key, and the kdf appends a constant after it */
+        if ((ret == WH_ERROR_NOSPACE) ||
+            ((ret == 0) && (keySz != WH_SHE_KEY_SZ))) {
+            ret = WH_SHE_ERC_KEY_INVALID;
+        }
+    }
     /* make K2 using AES-MP(authKey | WH_SHE_KEY_UPDATE_MAC_C) */
     if (ret == 0) {
         /* add WH_SHE_KEY_UPDATE_MAC_C to the input */
@@ -476,10 +602,11 @@ static int _LoadKey(whServerContext* server, uint16_t magic, uint16_t req_size,
         /* do kdf */
         ret = _AesMp16(server, kdfInput, keySz + sizeof(_SHE_KEY_UPDATE_MAC_C),
                        tmpKey);
+        if (ret != 0) {
+            ret = WH_SHE_ERC_GENERAL_ERROR;
+        }
     }
-    else {
-        ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
-    }
+
     /* cmac messageOne and messageTwo using K2 as the cmac key */
     if (ret == 0) {
         uint8_t cmacInput[sizeof(req.messageOne) + sizeof(req.messageTwo)];
@@ -489,13 +616,12 @@ static int _LoadKey(whServerContext* server, uint16_t magic, uint16_t req_size,
                sizeof(req.messageTwo));
 
         field = AES_BLOCK_SIZE;
-        ret   = wc_AesCmacGenerate_ex(server->she->sheCmac, cmacOutput,
-                                      (word32*)&field, cmacInput,
-                                      sizeof(cmacInput), tmpKey, WH_SHE_KEY_SZ,
-                                      NULL, server->crypto->devId);
+        ret   = wc_AesCmacGenerate_ex(
+            server->she->sheCmac, cmacOutput, (word32*)&field, cmacInput,
+            sizeof(cmacInput), tmpKey, WH_SHE_KEY_SZ, NULL, server->devId);
     }
     /* compare digest to M3 */
-    if (ret == 0 && memcmp(req.messageThree, cmacOutput, field) != 0) {
+    if (ret == 0 && wh_Utils_ConstantCompare(req.messageThree, cmacOutput, field) != 0) {
         ret = WH_SHE_ERC_KEY_UPDATE_ERROR;
     }
     /* make K1 using AES-MP(authKey | WH_SHE_KEY_UPDATE_ENC_C) */
@@ -509,7 +635,7 @@ static int _LoadKey(whServerContext* server, uint16_t magic, uint16_t req_size,
     }
     /* decrypt messageTwo */
     if (ret == 0) {
-        ret = wc_AesInit(server->she->sheAes, NULL, server->crypto->devId);
+        ret = wc_AesInit(server->she->sheAes, NULL, server->devId);
     }
     if (ret == 0) {
         ret = wc_AesSetKey(server->she->sheAes, tmpKey, WH_SHE_KEY_SZ, NULL,
@@ -523,21 +649,36 @@ static int _LoadKey(whServerContext* server, uint16_t magic, uint16_t req_size,
     wc_AesFree(server->she->sheAes);
     /* load the target key */
     if (ret == 0) {
-        ret = wh_Server_KeystoreReadKey(server,
-                                        WH_MAKE_KEYID(WH_KEYTYPE_SHE,
-                                                      server->comm->client_id,
-                                                      _PopId(req.messageOne)),
-                                        meta, kdfInput, &keySz);
-        /* Extract count and flags from the label, even if it failed */
-        wh_She_Label2Meta(meta->label, &she_meta_count, &she_meta_flags);
-        /* if the keyslot is empty or write protection is not on continue */
-        if (ret == WH_ERROR_NOTFOUND ||
-            (she_meta_flags & WH_SHE_FLAG_WRITE_PROTECT) == 0) {
-            keyRet = ret;
-            ret    = 0;
+        keySz = WH_SHE_KEY_SZ;
+        ret   = wh_Server_KeystoreReadKey(
+            server,
+            WH_SHE_MAKE_KEYID(server->comm->client_id, _PopId(req.messageOne)),
+            meta, kdfInput, &keySz);
+        /* meta is left unset when the slot is too big for the buffer, so the
+         * label below would read as all zeros and clear the write protect */
+        if ((ret == WH_ERROR_NOSPACE) ||
+            ((ret == 0) && (keySz != WH_SHE_KEY_SZ))) {
+            ret = WH_SHE_ERC_KEY_INVALID;
         }
         else {
-            ret = WH_SHE_ERC_WRITE_PROTECTED;
+            /* Extract count and flags from the label, even if it failed */
+            wh_She_Label2Meta(meta->label, &she_meta_count, &she_meta_flags);
+            /* if the keyslot is empty or write protection is not on continue */
+            if (ret == WH_ERROR_NOTFOUND ||
+                (she_meta_flags & WH_SHE_FLAG_WRITE_PROTECT) == 0) {
+                keyRet = ret;
+                ret    = 0;
+            }
+            else {
+                ret = WH_SHE_ERC_WRITE_PROTECTED;
+            }
+        }
+    }
+    /* fetch the UID once for the M1 comparison and the M4 response */
+    if (ret == 0) {
+        ret = _GetUid(server, uid);
+        if (ret != 0) {
+            ret = WH_SHE_ERC_MEMORY_FAILURE;
         }
     }
     /* check UID == 0 */
@@ -548,8 +689,8 @@ static int _LoadKey(whServerContext* server, uint16_t magic, uint16_t req_size,
         }
     }
     /* compare to UID */
-    else if (ret == 0 && memcmp(req.messageOne, server->she->uid,
-                                sizeof(server->she->uid)) != 0) {
+    else if (ret == 0 && wh_Utils_ConstantCompare(req.messageOne, uid,
+                                WH_SHE_UID_SZ) != 0) {
         ret = WH_SHE_ERC_KEY_UPDATE_ERROR;
     }
     /* verify msg_counter_val is greater than stored value */
@@ -560,22 +701,38 @@ static int _LoadKey(whServerContext* server, uint16_t magic, uint16_t req_size,
     }
     /* write key with msg_counter_BE */
     if (ret == 0) {
-        meta->id       = WH_MAKE_KEYID(WH_KEYTYPE_SHE, server->comm->client_id,
-                                       _PopId(req.messageOne));
+        meta->id =
+            WH_SHE_MAKE_KEYID(server->comm->client_id, _PopId(req.messageOne));
         she_meta_flags = _PopFlags(req.messageTwo);
         she_meta_count = wh_Utils_ntohl(msg_counter_val) >> 4;
         /* Update the meta label with new values */
         wh_She_Meta2Label(she_meta_count, she_meta_flags, meta->label);
         meta->len = WH_SHE_KEY_SZ;
-        /* cache if ram key, overwrite otherwise */
-        if (WH_KEYID_ID(meta->id) == WH_SHE_RAM_KEY_ID) {
+        /* Cache the key when it is the RAM key, or when there is no NVM to
+         * persist to (e.g. a key primed via unwrap-and-cache on a no-NVM
+         * platform). In both cases the cache is the source of truth and there
+         * is no NVM slot to update; wh_Server_KeystoreCacheKey evicts any
+         * existing entry for this id first, so reads stay fresh without an
+         * explicit evict. Otherwise persist to NVM as before so the SHE key and
+         * its monotonic counter survive cache eviction and reboot; a
+         * cache-resident copy from the read above must not divert the update
+         * away from NVM. */
+        if (WH_KEYID_ID(meta->id) == WH_SHE_RAM_KEY_ID || server->nvm == NULL) {
             ret = wh_Server_KeystoreCacheKey(server, meta,
                                              req.messageTwo + WH_SHE_KEY_SZ);
         }
         else {
             ret = wh_Nvm_AddObject(server->nvm, meta, meta->len,
                                    req.messageTwo + WH_SHE_KEY_SZ);
-            /* read the evicted back from nvm */
+            /* Evict any cached copy so the cache-first read below returns
+             * the key just written, not a stale entry. */
+            if (ret == 0) {
+                ret = wh_Server_KeystoreEvictKey(server, meta->id);
+                if (ret == WH_ERROR_NOTFOUND) {
+                    ret = 0;
+                }
+            }
+            /* read the updated key back from nvm */
             if (ret == 0) {
                 keySz = WH_SHE_KEY_SZ;
                 ret   = wh_Server_KeystoreReadKey(server, meta->id, meta,
@@ -602,7 +759,7 @@ static int _LoadKey(whServerContext* server, uint16_t magic, uint16_t req_size,
                        meta->len + sizeof(_SHE_KEY_UPDATE_ENC_C), tmpKey);
     }
     if (ret == 0) {
-        ret = wc_AesInit(server->she->sheAes, NULL, server->crypto->devId);
+        ret = wc_AesInit(server->she->sheAes, NULL, server->devId);
     }
     if (ret == 0) {
         ret = wc_AesSetKey(server->she->sheAes, tmpKey, WH_SHE_KEY_SZ, NULL,
@@ -615,7 +772,7 @@ static int _LoadKey(whServerContext* server, uint16_t magic, uint16_t req_size,
         counter_buffer[3] |= 0x08;
 
         /* First copy UID into messageFour */
-        memcpy(resp.messageFour, server->she->uid, sizeof(server->she->uid));
+        memcpy(resp.messageFour, uid, WH_SHE_UID_SZ);
         /* Set ID and AuthID in last byte */
         resp.messageFour[15] =
             ((_PopId(req.messageOne) << 4) | _PopAuthId(req.messageOne));
@@ -642,7 +799,7 @@ static int _LoadKey(whServerContext* server, uint16_t magic, uint16_t req_size,
         ret   = wc_AesCmacGenerate_ex(server->she->sheCmac, resp.messageFive,
                                       (word32*)&field, resp.messageFour,
                                       sizeof(resp.messageFour), tmpKey,
-                                      WH_SHE_KEY_SZ, NULL, server->crypto->devId);
+                                      WH_SHE_KEY_SZ, NULL, server->devId);
     }
     if (ret == 0) {
         /* mark if the ram key was loaded */
@@ -655,6 +812,11 @@ static int _LoadKey(whServerContext* server, uint16_t magic, uint16_t req_size,
     resp.rc        = _TranslateSheReturnCode(ret);
     (void)wh_MessageShe_TranslateLoadKeyResponse(magic, &resp, resp_packet);
 
+    wh_Utils_ForceZero(kdfInput, sizeof(kdfInput));
+    wh_Utils_ForceZero(cmacOutput, sizeof(cmacOutput));
+    wh_Utils_ForceZero(tmpKey, sizeof(tmpKey));
+    wh_Utils_ForceZero(counter_buffer, sizeof(counter_buffer));
+
     return ret;
 }
 
@@ -662,22 +824,27 @@ static int _LoadPlainKey(whServerContext* server, uint16_t magic,
                          uint16_t req_size, const void* req_packet,
                          uint16_t* out_resp_size, void* resp_packet)
 {
-    (void)req_size;
-
     int           ret     = 0;
     whNvmMetadata meta[1] = {{0}};
 
-    whMessageShe_LoadPlainKeyRequest  req;
-    whMessageShe_LoadPlainKeyResponse resp;
+    whMessageShe_LoadPlainKeyRequest  req = {0};
+    whMessageShe_LoadPlainKeyResponse resp = {0};
 
-    (void)wh_MessageShe_TranslateLoadPlainKeyRequest(magic, req_packet, &req);
+    if (req_size < sizeof(req)) {
+        ret = WH_ERROR_BUFFER_SIZE;
+    }
+    if (ret == 0) {
+        ret = wh_MessageShe_TranslateLoadPlainKeyRequest(magic, req_packet,
+                                                         &req);
+    }
 
-    meta->id  = WH_MAKE_KEYID(WH_KEYTYPE_SHE, server->comm->client_id,
-                              WH_SHE_RAM_KEY_ID);
+    meta->id  = WH_SHE_MAKE_KEYID(server->comm->client_id, WH_SHE_RAM_KEY_ID);
     meta->len = WH_SHE_KEY_SZ;
 
     /* cache if ram key, overwrite otherwise */
-    ret = wh_Server_KeystoreCacheKey(server, meta, req.key);
+    if (ret == 0) {
+        ret = wh_Server_KeystoreCacheKey(server, meta, req.key);
+    }
     if (ret == 0) {
         server->she->ramKeyPlain = 1;
     }
@@ -695,7 +862,6 @@ static int _ExportRamKey(whServerContext* server, uint16_t magic,
                          uint16_t req_size, const void* req_packet,
                          uint16_t* out_resp_size, void* resp_packet)
 {
-    (void)req_size;
     (void)req_packet;
 
     int                               ret = 0;
@@ -704,29 +870,40 @@ static int _ExportRamKey(whServerContext* server, uint16_t magic,
     uint8_t                           kdfInput[WH_SHE_KEY_SZ * 2];
     uint8_t                           cmacOutput[AES_BLOCK_SIZE];
     uint8_t                           tmpKey[WH_SHE_KEY_SZ];
+    uint8_t                           uid[WH_SHE_UID_SZ];
     whNvmMetadata                     meta[1];
     uint32_t                          counter_val;
-    whMessageShe_ExportRamKeyResponse resp;
+    whMessageShe_ExportRamKeyResponse resp = {0};
+
+    if (req_size != 0) {
+        ret = WH_ERROR_BUFFER_SIZE;
+    }
 
     /* check if ram key was loaded by CMD_LOAD_PLAIN_KEY */
-    if (server->she->ramKeyPlain == 0) {
+    if ((ret == 0) && (server->she->ramKeyPlain == 0)) {
         ret = WH_SHE_ERC_KEY_INVALID;
     }
     /* read the auth key by AuthID */
     if (ret == 0) {
         keySz = WH_SHE_KEY_SZ;
-        ret   = wh_Server_KeystoreReadKey(server,
-                                          WH_MAKE_KEYID(WH_KEYTYPE_SHE,
-                                                        server->comm->client_id,
-                                                        WH_SHE_SECRET_KEY_ID),
-                                          meta, kdfInput, &keySz);
+        ret   = wh_Server_KeystoreReadKey(
+            server,
+            WH_SHE_MAKE_KEYID(server->comm->client_id, WH_SHE_SECRET_KEY_ID),
+            meta, kdfInput, &keySz);
         if (ret != 0) {
             ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
         }
     }
+    /* fetch the UID once for the M1 and M4 responses */
+    if (ret == 0) {
+        ret = _GetUid(server, uid);
+        if (ret != 0) {
+            ret = WH_SHE_ERC_MEMORY_FAILURE;
+        }
+    }
     if (ret == 0) {
         /* set UID, key id and authId */
-        memcpy(resp.messageOne, server->she->uid, sizeof(server->she->uid));
+        memcpy(resp.messageOne, uid, WH_SHE_UID_SZ);
         resp.messageOne[15] =
             ((WH_SHE_RAM_KEY_ID << 4) | (WH_SHE_SECRET_KEY_ID));
         /* add WH_SHE_KEY_UPDATE_ENC_C to the input */
@@ -741,21 +918,20 @@ static int _ExportRamKey(whServerContext* server, uint16_t magic,
         /* set the counter, flags and ram key */
         memset(resp.messageTwo, 0, sizeof(resp.messageTwo));
         /* set count to 1 */
-        counter_val = (wh_Utils_htonl(1) << 4);
+        counter_val = wh_Utils_htonl(1 << 4);
         memcpy(resp.messageTwo, &counter_val, sizeof(uint32_t));
         keySz    = WH_SHE_KEY_SZ;
         ret      = wh_Server_KeystoreReadKey(
-                 server,
-                 WH_MAKE_KEYID(WH_KEYTYPE_SHE, server->comm->client_id,
-                               WH_SHE_RAM_KEY_ID),
-                 meta, resp.messageTwo + WH_SHE_KEY_SZ, &keySz);
+            server,
+            WH_SHE_MAKE_KEYID(server->comm->client_id, WH_SHE_RAM_KEY_ID), meta,
+            resp.messageTwo + WH_SHE_KEY_SZ, &keySz);
         if (ret != 0) {
             ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
         }
     }
     /* encrypt M2 with K1 */
     if (ret == 0) {
-        ret = wc_AesInit(server->she->sheAes, NULL, server->crypto->devId);
+        ret = wc_AesInit(server->she->sheAes, NULL, server->devId);
     }
     if (ret == 0) {
         ret = wc_AesSetKey(server->she->sheAes, tmpKey, WH_SHE_KEY_SZ, NULL,
@@ -786,10 +962,9 @@ static int _ExportRamKey(whServerContext* server, uint16_t magic,
                sizeof(resp.messageTwo));
 
         field = AES_BLOCK_SIZE;
-        ret   = wc_AesCmacGenerate_ex(server->she->sheCmac, resp.messageThree,
-                                      (word32*)&field, cmacInput,
-                                      sizeof(cmacInput), tmpKey, WH_SHE_KEY_SZ,
-                                      NULL, server->crypto->devId);
+        ret   = wc_AesCmacGenerate_ex(
+            server->she->sheCmac, resp.messageThree, (word32*)&field, cmacInput,
+            sizeof(cmacInput), tmpKey, WH_SHE_KEY_SZ, NULL, server->devId);
     }
     if (ret == 0) {
         /* copy the ram key to kdfInput */
@@ -803,7 +978,7 @@ static int _ExportRamKey(whServerContext* server, uint16_t magic,
     }
     /* set K3 as encryption key */
     if (ret == 0) {
-        ret = wc_AesInit(server->she->sheAes, NULL, server->crypto->devId);
+        ret = wc_AesInit(server->she->sheAes, NULL, server->devId);
     }
     if (ret == 0) {
         ret = wc_AesSetKey(server->she->sheAes, tmpKey, WH_SHE_KEY_SZ, NULL,
@@ -812,7 +987,7 @@ static int _ExportRamKey(whServerContext* server, uint16_t magic,
     if (ret == 0) {
         memset(resp.messageFour, 0, sizeof(resp.messageFour));
         /* set counter to 1, pad with 1 bit */
-        counter_val = (wh_Utils_htonl(1) << 4);
+        counter_val = wh_Utils_htonl(1 << 4);
         memcpy(resp.messageFour + WH_SHE_KEY_SZ, &counter_val,
                sizeof(uint32_t));
         resp.messageFour[WH_SHE_KEY_SZ + 3] |= 0x08;
@@ -825,7 +1000,7 @@ static int _ExportRamKey(whServerContext* server, uint16_t magic,
     wc_AesFree(server->she->sheAes);
     if (ret == 0) {
         /* set UID, key id and authId */
-        memcpy(resp.messageFour, server->she->uid, sizeof(server->she->uid));
+        memcpy(resp.messageFour, uid, WH_SHE_UID_SZ);
         resp.messageFour[15] =
             ((WH_SHE_RAM_KEY_ID << 4) | (WH_SHE_SECRET_KEY_ID));
         /* add WH_SHE_KEY_UPDATE_MAC_C to the input */
@@ -841,13 +1016,17 @@ static int _ExportRamKey(whServerContext* server, uint16_t magic,
         ret   = wc_AesCmacGenerate_ex(server->she->sheCmac, resp.messageFive,
                                       (word32*)&field, resp.messageFour,
                                       sizeof(resp.messageFour), tmpKey,
-                                      WH_SHE_KEY_SZ, NULL, server->crypto->devId);
+                                      WH_SHE_KEY_SZ, NULL, server->devId);
     }
 
     resp.rc = _TranslateSheReturnCode(ret);
     (void)wh_MessageShe_TranslateExportRamKeyResponse(magic, &resp,
                                                       resp_packet);
     *out_resp_size = sizeof(resp);
+
+    wh_Utils_ForceZero(kdfInput, sizeof(kdfInput));
+    wh_Utils_ForceZero(cmacOutput, sizeof(cmacOutput));
+    wh_Utils_ForceZero(tmpKey, sizeof(tmpKey));
 
     return ret;
 }
@@ -856,7 +1035,6 @@ static int _InitRnd(whServerContext* server, uint16_t magic, uint16_t req_size,
                     const void* req_packet, uint16_t* out_resp_size,
                     void* resp_packet)
 {
-    (void)req_size;
     (void)req_packet;
 
     int                          ret = 0;
@@ -865,20 +1043,23 @@ static int _InitRnd(whServerContext* server, uint16_t magic, uint16_t req_size,
     uint8_t                      cmacOutput[AES_BLOCK_SIZE];
     uint8_t                      tmpKey[WH_SHE_KEY_SZ];
     whNvmMetadata                meta[1] = {0};
-    whMessageShe_InitRngResponse resp;
+    whMessageShe_InitRngResponse resp = {0};
+
+    if (req_size != 0) {
+        ret = WH_ERROR_BUFFER_SIZE;
+    }
 
     /* check that init hasn't already been called since startup */
-    if (server->she->rndInited == 1) {
+    if ((ret == 0) && (server->she->rndInited == 1)) {
         ret = WH_SHE_ERC_SEQUENCE_ERROR;
     }
     /* read secret key */
     if (ret == 0) {
         keySz = WH_SHE_KEY_SZ;
-        ret   = wh_Server_KeystoreReadKey(server,
-                                          WH_MAKE_KEYID(WH_KEYTYPE_SHE,
-                                                        server->comm->client_id,
-                                                        WH_SHE_SECRET_KEY_ID),
-                                          meta, kdfInput, &keySz);
+        ret   = wh_Server_KeystoreReadKey(
+            server,
+            WH_SHE_MAKE_KEYID(server->comm->client_id, WH_SHE_SECRET_KEY_ID),
+            meta, kdfInput, &keySz);
         if (ret != 0) {
             ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
         }
@@ -894,18 +1075,17 @@ static int _InitRnd(whServerContext* server, uint16_t magic, uint16_t req_size,
     /* read the current PRNG_SEED, i - 1, to cmacOutput */
     if (ret == 0) {
         keySz = WH_SHE_KEY_SZ;
-        ret   = wh_Server_KeystoreReadKey(server,
-                                          WH_MAKE_KEYID(WH_KEYTYPE_SHE,
-                                                        server->comm->client_id,
-                                                        WH_SHE_PRNG_SEED_ID),
-                                          meta, cmacOutput, &keySz);
+        ret   = wh_Server_KeystoreReadKey(
+            server,
+            WH_SHE_MAKE_KEYID(server->comm->client_id, WH_SHE_PRNG_SEED_ID),
+            meta, cmacOutput, &keySz);
         if (ret != 0) {
             ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
         }
     }
     /* set up aes */
     if (ret == 0) {
-        ret = wc_AesInit(server->she->sheAes, NULL, server->crypto->devId);
+        ret = wc_AesInit(server->she->sheAes, NULL, server->devId);
     }
     if (ret == 0) {
         ret = wc_AesSetKey(server->she->sheAes, tmpKey, WH_SHE_KEY_SZ, NULL,
@@ -920,10 +1100,18 @@ static int _InitRnd(whServerContext* server, uint16_t magic, uint16_t req_size,
     wc_AesFree(server->she->sheAes);
     /* save PRNG_SEED, i */
     if (ret == 0) {
-        meta->id  = WH_MAKE_KEYID(WH_KEYTYPE_SHE, server->comm->client_id,
-                                  WH_SHE_PRNG_SEED_ID);
+        meta->id =
+            WH_SHE_MAKE_KEYID(server->comm->client_id, WH_SHE_PRNG_SEED_ID);
         meta->len = WH_SHE_KEY_SZ;
-        ret       = wh_Nvm_AddObject(server->nvm, meta, meta->len, cmacOutput);
+        /* Persist the PRNG seed to NVM, or cache it when there is no NVM to
+         * persist to. wh_Server_KeystoreCacheKey evicts any existing entry for
+         * this id first. */
+        if (server->nvm == NULL) {
+            ret = wh_Server_KeystoreCacheKey(server, meta, cmacOutput);
+        }
+        else {
+            ret = wh_Nvm_AddObject(server->nvm, meta, meta->len, cmacOutput);
+        }
         if (ret != 0) {
             ret = WH_SHE_ERC_KEY_UPDATE_ERROR;
         }
@@ -949,6 +1137,10 @@ static int _InitRnd(whServerContext* server, uint16_t magic, uint16_t req_size,
     (void)wh_MessageShe_TranslateInitRngResponse(magic, &resp, resp_packet);
     *out_resp_size = sizeof(resp);
 
+    wh_Utils_ForceZero(kdfInput, sizeof(kdfInput));
+    wh_Utils_ForceZero(cmacOutput, sizeof(cmacOutput));
+    wh_Utils_ForceZero(tmpKey, sizeof(tmpKey));
+
     return ret;
 }
 
@@ -957,20 +1149,23 @@ static int _Rnd(whServerContext* server, uint16_t magic, uint16_t req_size,
                 const void* req_packet, uint16_t* out_resp_size,
                 void* resp_packet)
 {
-    (void)req_size;
     (void)req_packet;
 
     int                      ret = 0;
-    whMessageShe_RndResponse resp;
+    whMessageShe_RndResponse resp = {0};
+
+    if (req_size != 0) {
+        ret = WH_ERROR_BUFFER_SIZE;
+    }
 
     /* check that rng has been inited */
-    if (server->she->rndInited == 0) {
+    if ((ret == 0) && (server->she->rndInited == 0)) {
         ret = WH_SHE_ERC_RNG_SEED;
     }
 
     /* set up aes */
     if (ret == 0) {
-        ret = wc_AesInit(server->she->sheAes, NULL, server->crypto->devId);
+        ret = wc_AesInit(server->she->sheAes, NULL, server->devId);
     }
 
     /* use PRNG_KEY as the encryption key */
@@ -1004,19 +1199,22 @@ static int _ExtendSeed(whServerContext* server, uint16_t magic,
                        uint16_t req_size, const void* req_packet,
                        uint16_t* out_resp_size, void* resp_packet)
 {
-    (void)req_size;
-
     int                             ret = 0;
     uint32_t                        keySz;
     uint8_t                         kdfInput[WH_SHE_KEY_SZ * 2];
     whNvmMetadata                   meta[1] = {0};
-    whMessageShe_ExtendSeedRequest  req;
-    whMessageShe_ExtendSeedResponse resp;
+    whMessageShe_ExtendSeedRequest  req = {0};
+    whMessageShe_ExtendSeedResponse resp = {0};
 
-    (void)wh_MessageShe_TranslateExtendSeedRequest(magic, req_packet, &req);
+    if (req_size < sizeof(req)) {
+        ret = WH_ERROR_BUFFER_SIZE;
+    }
+    if (ret == 0) {
+        ret = wh_MessageShe_TranslateExtendSeedRequest(magic, req_packet, &req);
+    }
 
     /* check that rng has been inited */
-    if (server->she->rndInited == 0) {
+    if ((ret == 0) && (server->she->rndInited == 0)) {
         ret = WH_SHE_ERC_RNG_SEED;
     }
     if (ret == 0) {
@@ -1031,11 +1229,10 @@ static int _ExtendSeed(whServerContext* server, uint16_t magic,
     /* read the PRNG_SEED into kdfInput */
     if (ret == 0) {
         keySz = WH_SHE_KEY_SZ;
-        ret   = wh_Server_KeystoreReadKey(server,
-                                          WH_MAKE_KEYID(WH_KEYTYPE_SHE,
-                                                        server->comm->client_id,
-                                                        WH_SHE_PRNG_SEED_ID),
-                                          meta, kdfInput, &keySz);
+        ret   = wh_Server_KeystoreReadKey(
+            server,
+            WH_SHE_MAKE_KEYID(server->comm->client_id, WH_SHE_PRNG_SEED_ID),
+            meta, kdfInput, &keySz);
         if (ret != 0) {
             ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
         }
@@ -1047,10 +1244,17 @@ static int _ExtendSeed(whServerContext* server, uint16_t magic,
     }
     /* save PRNG_SEED */
     if (ret == 0) {
-        meta->id  = WH_MAKE_KEYID(WH_KEYTYPE_SHE, server->comm->client_id,
-                                  WH_SHE_PRNG_SEED_ID);
+        meta->id =
+            WH_SHE_MAKE_KEYID(server->comm->client_id, WH_SHE_PRNG_SEED_ID);
         meta->len = WH_SHE_KEY_SZ;
-        ret       = wh_Nvm_AddObject(server->nvm, meta, meta->len, kdfInput);
+        /* Persist to NVM, or cache when there is no NVM.
+         * wh_Server_KeystoreCacheKey evicts any existing entry for this id. */
+        if (server->nvm == NULL) {
+            ret = wh_Server_KeystoreCacheKey(server, meta, kdfInput);
+        }
+        else {
+            ret = wh_Nvm_AddObject(server->nvm, meta, meta->len, kdfInput);
+        }
         if (ret != 0) {
             ret = WH_SHE_ERC_KEY_UPDATE_ERROR;
         }
@@ -1061,6 +1265,8 @@ static int _ExtendSeed(whServerContext* server, uint16_t magic,
     (void)wh_MessageShe_TranslateExtendSeedResponse(magic, &resp, resp_packet);
     *out_resp_size = sizeof(resp);
 
+    wh_Utils_ForceZero(kdfInput, sizeof(kdfInput));
+
     return ret;
 }
 
@@ -1068,38 +1274,51 @@ static int _EncEcb(whServerContext* server, uint16_t magic, uint16_t req_size,
                    const void* req_packet, uint16_t* out_resp_size,
                    void* resp_packet)
 {
-    (void)req_size;
-
-    int      ret;
-    uint32_t field;
+    int      ret = 0;
+    uint32_t field = 0;
     uint32_t keySz;
     uint8_t* in;
     uint8_t* out;
     uint8_t  tmpKey[WH_SHE_KEY_SZ];
 
-    whMessageShe_EncEcbRequest  req;
-    whMessageShe_EncEcbResponse resp;
+    whMessageShe_EncEcbRequest  req = {0};
+    whMessageShe_EncEcbResponse resp = {0};
 
     /* in and out are after the fixed sized fields */
     in  = (uint8_t*)req_packet + sizeof(req);
     out = (uint8_t*)resp_packet + sizeof(resp);
 
-    (void)wh_MessageShe_TranslateEncEcbRequest(magic, req_packet, &req);
-
-    /* load the key */
-    keySz = WH_SHE_KEY_SZ;
-    field = req.sz;
-    /* only process a multiple of block size */
-    field -= (field % AES_BLOCK_SIZE);
-    ret = wh_Server_KeystoreReadKey(
-        server,
-        WH_MAKE_KEYID(WH_KEYTYPE_SHE, server->comm->client_id, req.keyId), NULL,
-        tmpKey, &keySz);
-    if (ret == 0) {
-        ret = wc_AesInit(server->she->sheAes, NULL, server->crypto->devId);
+    if (req_size < sizeof(req)) {
+        ret = WH_ERROR_BUFFER_SIZE;
     }
-    else {
-        ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
+    if (ret == 0) {
+        ret = wh_MessageShe_TranslateEncEcbRequest(magic, req_packet, &req);
+    }
+    if (ret == 0) {
+        keySz = WH_SHE_KEY_SZ;
+        field = req.sz;
+        /* only process a multiple of block size */
+        field -= (field % AES_BLOCK_SIZE);
+        /* Guard against 32-bit size_t overflow: check field alone first */
+        if (field > WOLFHSM_CFG_COMM_DATA_LEN ||
+            req_size < (sizeof(req) + field)) {
+            ret = WH_ERROR_BUFFER_SIZE;
+        }
+        else if ((sizeof(resp) + field) > WOLFHSM_CFG_COMM_DATA_LEN) {
+            ret = WH_ERROR_BUFFER_SIZE;
+        }
+    }
+    if (ret == 0) {
+        /* load the key */
+        ret = wh_Server_KeystoreReadKey(
+            server, WH_SHE_MAKE_KEYID(server->comm->client_id, req.keyId), NULL,
+            tmpKey, &keySz);
+        if (ret == 0) {
+            ret = wc_AesInit(server->she->sheAes, NULL, server->devId);
+        }
+        else {
+            ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
+        }
     }
     if (ret == 0) {
         ret = wc_AesSetKey(server->she->sheAes, tmpKey, keySz, NULL,
@@ -1120,6 +1339,9 @@ static int _EncEcb(whServerContext* server, uint16_t magic, uint16_t req_size,
     }
     resp.rc = _TranslateSheReturnCode(ret);
     (void)wh_MessageShe_TranslateEncEcbResponse(magic, &resp, resp_packet);
+
+    wh_Utils_ForceZero(tmpKey, sizeof(tmpKey));
+
     return ret;
 }
 
@@ -1127,38 +1349,53 @@ static int _EncCbc(whServerContext* server, uint16_t magic, uint16_t req_size,
                    const void* req_packet, uint16_t* out_resp_size,
                    void* resp_packet)
 {
-    (void)req_size;
-
-    int                         ret;
-    uint32_t                    field;
+    int                         ret = 0;
+    uint32_t                    field = 0;
     uint32_t                    keySz;
     uint8_t*                    in;
     uint8_t*                    out;
     uint8_t                     tmpKey[WH_SHE_KEY_SZ];
-    whMessageShe_EncCbcRequest  req;
-    whMessageShe_EncCbcResponse resp;
+    whMessageShe_EncCbcRequest  req = {0};
+    whMessageShe_EncCbcResponse resp = {0};
 
     /* in and out are after the fixed sized fields */
     in  = (uint8_t*)req_packet + sizeof(req);
     out = (uint8_t*)resp_packet + sizeof(resp);
 
-    (void)wh_MessageShe_TranslateEncCbcRequest(magic, req_packet, &req);
-
-    /* load the key */
-    keySz = WH_SHE_KEY_SZ;
-    field = req.sz;
-    /* only process a multiple of block size */
-    field -= (field % AES_BLOCK_SIZE);
-    ret = wh_Server_KeystoreReadKey(
-        server,
-        WH_MAKE_KEYID(WH_KEYTYPE_SHE, server->comm->client_id, req.keyId), NULL,
-        tmpKey, &keySz);
+    if (req_size < sizeof(req)) {
+        ret = WH_ERROR_BUFFER_SIZE;
+    }
 
     if (ret == 0) {
-        ret = wc_AesInit(server->she->sheAes, NULL, server->crypto->devId);
+        ret = wh_MessageShe_TranslateEncCbcRequest(magic, req_packet, &req);
     }
-    else {
-        ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
+
+    if (ret == 0) {
+        keySz = WH_SHE_KEY_SZ;
+        field = req.sz;
+        /* only process a multiple of block size */
+        field -= (field % AES_BLOCK_SIZE);
+        /* Guard against 32-bit size_t overflow: check field alone first */
+        if (field > WOLFHSM_CFG_COMM_DATA_LEN ||
+            req_size < (sizeof(req) + field)) {
+            ret = WH_ERROR_BUFFER_SIZE;
+        }
+        else if ((sizeof(resp) + field) > WOLFHSM_CFG_COMM_DATA_LEN) {
+            ret = WH_ERROR_BUFFER_SIZE;
+        }
+    }
+
+    if (ret == 0) {
+        /* load the key */
+        ret = wh_Server_KeystoreReadKey(
+            server, WH_SHE_MAKE_KEYID(server->comm->client_id, req.keyId), NULL,
+            tmpKey, &keySz);
+        if (ret == 0) {
+            ret = wc_AesInit(server->she->sheAes, NULL, server->devId);
+        }
+        else {
+            ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
+        }
     }
 
     if (ret == 0) {
@@ -1185,6 +1422,8 @@ static int _EncCbc(whServerContext* server, uint16_t magic, uint16_t req_size,
     resp.rc = _TranslateSheReturnCode(ret);
     (void)wh_MessageShe_TranslateEncCbcResponse(magic, &resp, resp_packet);
 
+    wh_Utils_ForceZero(tmpKey, sizeof(tmpKey));
+
     return ret;
 }
 
@@ -1192,38 +1431,54 @@ static int _DecEcb(whServerContext* server, uint16_t magic, uint16_t req_size,
                    const void* req_packet, uint16_t* out_resp_size,
                    void* resp_packet)
 {
-    (void)req_size;
-
-    int      ret;
-    uint32_t field;
+    int      ret = 0;
+    uint32_t field = 0;
     uint32_t keySz;
     uint8_t* in;
     uint8_t* out;
     uint8_t  tmpKey[WH_SHE_KEY_SZ];
 
-    whMessageShe_DecEcbRequest  req;
-    whMessageShe_DecEcbResponse resp;
+    whMessageShe_DecEcbRequest  req = {0};
+    whMessageShe_DecEcbResponse resp = {0};
 
     /* in and out are after the fixed sized fields */
     in  = (uint8_t*)req_packet + sizeof(req);
     out = (uint8_t*)resp_packet + sizeof(resp);
 
-    (void)wh_MessageShe_TranslateDecEcbRequest(magic, req_packet, &req);
-
-    /* load the key */
-    keySz = WH_SHE_KEY_SZ;
-    field = req.sz;
-    /* only process a multiple of block size */
-    field -= (field % AES_BLOCK_SIZE);
-    ret = wh_Server_KeystoreReadKey(
-        server,
-        WH_MAKE_KEYID(WH_KEYTYPE_SHE, server->comm->client_id, req.keyId), NULL,
-        tmpKey, &keySz);
-    if (ret == 0) {
-        ret = wc_AesInit(server->she->sheAes, NULL, server->crypto->devId);
+    if (req_size < sizeof(req)) {
+        ret = WH_ERROR_BUFFER_SIZE;
     }
-    else {
-        ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
+
+    if (ret == 0) {
+        ret = wh_MessageShe_TranslateDecEcbRequest(magic, req_packet, &req);
+    }
+
+    if (ret == 0) {
+        keySz = WH_SHE_KEY_SZ;
+        field = req.sz;
+        /* only process a multiple of block size */
+        field -= (field % AES_BLOCK_SIZE);
+        /* Guard against 32-bit size_t overflow: check field alone first */
+        if (field > WOLFHSM_CFG_COMM_DATA_LEN ||
+            req_size < (sizeof(req) + field)) {
+            ret = WH_ERROR_BUFFER_SIZE;
+        }
+        else if ((sizeof(resp) + field) > WOLFHSM_CFG_COMM_DATA_LEN) {
+            ret = WH_ERROR_BUFFER_SIZE;
+        }
+    }
+
+    if (ret == 0) {
+        /* load the key */
+        ret = wh_Server_KeystoreReadKey(
+            server, WH_SHE_MAKE_KEYID(server->comm->client_id, req.keyId), NULL,
+            tmpKey, &keySz);
+        if (ret == 0) {
+            ret = wc_AesInit(server->she->sheAes, NULL, server->devId);
+        }
+        else {
+            ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
+        }
     }
 
     if (ret == 0) {
@@ -1249,6 +1504,8 @@ static int _DecEcb(whServerContext* server, uint16_t magic, uint16_t req_size,
     resp.rc = _TranslateSheReturnCode(ret);
     (void)wh_MessageShe_TranslateDecEcbResponse(magic, &resp, resp_packet);
 
+    wh_Utils_ForceZero(tmpKey, sizeof(tmpKey));
+
     return ret;
 }
 
@@ -1256,38 +1513,56 @@ static int _DecCbc(whServerContext* server, uint16_t magic, uint16_t req_size,
                    const void* req_packet, uint16_t* out_resp_size,
                    void* resp_packet)
 {
-    (void)req_size;
-
-    int                         ret;
-    uint32_t                    field;
+    int                         ret = 0;
+    uint32_t                    field = 0;
     uint32_t                    keySz;
     uint8_t*                    in;
     uint8_t*                    out;
     uint8_t                     tmpKey[WH_SHE_KEY_SZ];
-    whMessageShe_DecCbcRequest  req;
-    whMessageShe_DecCbcResponse resp;
+    whMessageShe_DecCbcRequest  req = {0};
+    whMessageShe_DecCbcResponse resp = {0};
 
     /* in and out are after the fixed sized fields */
     in  = (uint8_t*)req_packet + sizeof(req);
     out = (uint8_t*)resp_packet + sizeof(resp);
 
-    (void)wh_MessageShe_TranslateDecCbcRequest(magic, req_packet, &req);
-
-    /* load the key */
-    keySz = WH_SHE_KEY_SZ;
-    field = req.sz;
-    /* only process a multiple of block size */
-    field -= (field % AES_BLOCK_SIZE);
-    ret = wh_Server_KeystoreReadKey(
-        server,
-        WH_MAKE_KEYID(WH_KEYTYPE_SHE, server->comm->client_id, req.keyId), NULL,
-        tmpKey, &keySz);
+    if (req_size < sizeof(req)) {
+        ret = WH_ERROR_BUFFER_SIZE;
+    }
 
     if (ret == 0) {
-        ret = wc_AesInit(server->she->sheAes, NULL, server->crypto->devId);
+        ret = wh_MessageShe_TranslateDecCbcRequest(magic, req_packet, &req);
     }
-    else {
-        ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
+
+    if (ret == 0) {
+        keySz = WH_SHE_KEY_SZ;
+        field = req.sz;
+        /* only process a multiple of block size */
+        field -= (field % AES_BLOCK_SIZE);
+        /* Guard against 32-bit size_t overflow: check field alone first */
+        if (field > WOLFHSM_CFG_COMM_DATA_LEN ||
+            req_size < (sizeof(req) + field)) {
+            ret = WH_ERROR_BUFFER_SIZE;
+        }
+        else if ((sizeof(resp) + field) > WOLFHSM_CFG_COMM_DATA_LEN) {
+            ret = WH_ERROR_BUFFER_SIZE;
+        }
+    }
+
+    if (ret == 0) {
+        /* load the key */
+        ret = wh_Server_KeystoreReadKey(
+            server, WH_SHE_MAKE_KEYID(server->comm->client_id, req.keyId), NULL,
+            tmpKey, &keySz);
+        if (ret == 0 && keySz != WH_SHE_KEY_SZ) {
+            ret = WH_SHE_ERC_KEY_INVALID;
+        }
+        if (ret == 0) {
+            ret = wc_AesInit(server->she->sheAes, NULL, server->devId);
+        }
+        else {
+            ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
+        }
     }
 
     if (ret == 0) {
@@ -1314,6 +1589,8 @@ static int _DecCbc(whServerContext* server, uint16_t magic, uint16_t req_size,
     resp.rc = _TranslateSheReturnCode(ret);
     (void)wh_MessageShe_TranslateDecCbcResponse(magic, &resp, resp_packet);
 
+    wh_Utils_ForceZero(tmpKey, sizeof(tmpKey));
+
     return ret;
 }
 
@@ -1321,40 +1598,58 @@ static int _GenerateMac(whServerContext* server, uint16_t magic,
                         uint16_t req_size, const void* req_packet,
                         uint16_t* out_resp_size, void* resp_packet)
 {
-    (void)req_size;
-
-    int                         ret;
+    int                         ret = 0;
     uint32_t                    field = AES_BLOCK_SIZE;
     uint32_t                    keySz;
     uint8_t*                    in;
     uint8_t                     tmpKey[WH_SHE_KEY_SZ];
-    whMessageShe_GenMacRequest  req;
-    whMessageShe_GenMacResponse resp;
+    whMessageShe_GenMacRequest  req = {0};
+    whMessageShe_GenMacResponse resp = {0};
 
     /* in and out are after the fixed sized fields */
     in = (uint8_t*)req_packet + sizeof(req);
 
-    (void)wh_MessageShe_TranslateGenMacRequest(magic, req_packet, &req);
-
-    /* load the key */
-    keySz = WH_SHE_KEY_SZ;
-    ret   = wh_Server_KeystoreReadKey(
-          server,
-          WH_MAKE_KEYID(WH_KEYTYPE_SHE, server->comm->client_id, req.keyId), NULL,
-          tmpKey, &keySz);
-    /* hash the message */
-    if (ret == 0) {
-        ret = wc_AesCmacGenerate_ex(server->she->sheCmac, resp.mac,
-                                    (word32*)&field, in, req.sz, tmpKey,
-                                    WH_SHE_KEY_SZ, NULL, server->crypto->devId);
+    if (req_size < sizeof(req)) {
+        ret = WH_ERROR_BUFFER_SIZE;
     }
-    else {
-        ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
+
+    if (ret == 0) {
+        ret = wh_MessageShe_TranslateGenMacRequest(magic, req_packet, &req);
+    }
+
+    if (ret == 0) {
+        /* Guard against 32-bit size_t overflow: check req.sz alone first */
+        if (req.sz > WOLFHSM_CFG_COMM_DATA_LEN ||
+            req_size < (sizeof(req) + req.sz)) {
+            ret = WH_ERROR_BUFFER_SIZE;
+        }
+    }
+
+    if (ret == 0) {
+        /* load the key */
+        keySz = WH_SHE_KEY_SZ;
+        ret   = wh_Server_KeystoreReadKey(
+            server, WH_SHE_MAKE_KEYID(server->comm->client_id, req.keyId), NULL,
+            tmpKey, &keySz);
+        if (ret == 0 && keySz != WH_SHE_KEY_SZ) {
+            ret = WH_SHE_ERC_KEY_INVALID;
+        }
+        /* hash the message */
+        if (ret == 0) {
+            ret = wc_AesCmacGenerate_ex(server->she->sheCmac, resp.mac,
+                                        (word32*)&field, in, req.sz, tmpKey,
+                                        WH_SHE_KEY_SZ, NULL, server->devId);
+        }
+        else {
+            ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
+        }
     }
 
     resp.rc = _TranslateSheReturnCode(ret);
     (void)wh_MessageShe_TranslateGenMacResponse(magic, &resp, resp_packet);
     *out_resp_size = sizeof(resp);
+
+    wh_Utils_ForceZero(tmpKey, sizeof(tmpKey));
 
     return ret;
 }
@@ -1363,49 +1658,148 @@ static int _VerifyMac(whServerContext* server, uint16_t magic,
                       uint16_t req_size, const void* req_packet,
                       uint16_t* out_resp_size, void* resp_packet)
 {
-    (void)req_size;
-
-    int                            ret;
+    int                            ret = 0;
     uint32_t                       keySz;
+    uint32_t                       totalLen;
     uint8_t*                       message;
     uint8_t*                       mac;
     uint8_t                        tmpKey[WH_SHE_KEY_SZ];
-    whMessageShe_VerifyMacRequest  req;
-    whMessageShe_VerifyMacResponse resp;
+    whMessageShe_VerifyMacRequest  req = {0};
+    whMessageShe_VerifyMacResponse resp = {0};
 
+    if (req_size < sizeof(req)) {
+        ret = WH_ERROR_BUFFER_SIZE;
+    }
 
-    (void)wh_MessageShe_TranslateVerifyMacRequest(magic, req_packet, &req);
-
-    /* in and mac are after the fixed sized fields */
-    message = (uint8_t*)req_packet + sizeof(req);
-    mac     = message + req.messageLen;
-
-    /* load the key */
-    keySz = WH_SHE_KEY_SZ;
-    ret   = wh_Server_KeystoreReadKey(
-          server,
-          WH_MAKE_KEYID(WH_KEYTYPE_SHE, server->comm->client_id, req.keyId), NULL,
-          tmpKey, &keySz);
-    /* verify the mac */
     if (ret == 0) {
-        ret = wc_AesCmacVerify_ex(server->she->sheCmac, mac, req.macLen,
-                                  message, req.messageLen, tmpKey, keySz, NULL,
-                                  server->crypto->devId);
-        /* only evaluate if key was found */
-        if (ret == 0) {
-            resp.status = 0;
+        ret = wh_MessageShe_TranslateVerifyMacRequest(magic, req_packet, &req);
+    }
+
+    if (ret == 0) {
+        /* in and mac are after the fixed sized fields */
+        message = (uint8_t*)req_packet + sizeof(req);
+        mac     = NULL;
+        totalLen = req.messageLen + req.macLen;
+        /* Guard against 32-bit size_t overflow: check totalLen alone first */
+        if ((totalLen < req.messageLen) ||
+            (totalLen > WOLFHSM_CFG_COMM_DATA_LEN) ||
+            (req_size < (sizeof(req) + totalLen))) {
+            ret = WH_ERROR_BUFFER_SIZE;
         }
         else {
-            resp.status = 1;
+            mac = message + req.messageLen;
         }
     }
-    else {
-        ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
+
+    /* load the key */
+    if (ret == 0) {
+        keySz = WH_SHE_KEY_SZ;
+        ret   = wh_Server_KeystoreReadKey(
+            server, WH_SHE_MAKE_KEYID(server->comm->client_id, req.keyId), NULL,
+            tmpKey, &keySz);
+        if (ret == 0 && keySz != WH_SHE_KEY_SZ) {
+            ret = WH_SHE_ERC_KEY_INVALID;
+        }
+        /* verify the mac */
+        if (ret == 0) {
+            ret = wc_AesCmacVerify_ex(server->she->sheCmac, mac, req.macLen,
+                                      message, req.messageLen, tmpKey, keySz,
+                                      NULL, server->devId);
+            if (ret == 0) {
+                resp.status = 0;
+            }
+            else {
+                /* Verify is allowed to fail, per SHE spec.
+                   Capture status in the response, but return success to ensure
+                   that the response is sent. */
+                resp.status = 1;
+                ret = 0;
+            }
+        }
+        else {
+            ret = WH_SHE_ERC_KEY_NOT_AVAILABLE;
+        }
     }
 
     resp.rc = _TranslateSheReturnCode(ret);
     (void)wh_MessageShe_TranslateVerifyMacResponse(magic, &resp, resp_packet);
     *out_resp_size = sizeof(resp);
+
+    wh_Utils_ForceZero(tmpKey, sizeof(tmpKey));
+
+    return ret;
+}
+
+static int _GetId(whServerContext* server, uint16_t magic, uint16_t req_size,
+                  const void* req_packet, uint16_t* out_resp_size,
+                  void* resp_packet)
+{
+    int                        ret = 0;
+    uint32_t                   field = AES_BLOCK_SIZE;
+    uint32_t                   keySz;
+    uint8_t                    tmpKey[WH_SHE_KEY_SZ];
+    /* CMAC input: CHALLENGE || UID || SREG */
+    uint8_t                    macIn[WH_SHE_KEY_SZ + WH_SHE_UID_SZ + 1];
+    uint8_t                    uid[WH_SHE_UID_SZ];
+    whMessageShe_GetIdRequest  req = {0};
+    whMessageShe_GetIdResponse resp = {0};
+
+    if (req_size < sizeof(req)) {
+        ret = WH_ERROR_BUFFER_SIZE;
+    }
+
+    if (ret == 0) {
+        ret = wh_MessageShe_TranslateGetIdRequest(magic, req_packet, &req);
+    }
+
+    if (ret == 0) {
+        ret = _GetUid(server, uid);
+        if (ret != 0) {
+            ret = WH_SHE_ERC_MEMORY_FAILURE;
+        }
+    }
+
+    if (ret == 0) {
+        /* Assemble the CMAC input: challenge || uid || sreg */
+        uint8_t sreg = _BuildSreg(server);
+        memcpy(macIn, req.challenge, WH_SHE_KEY_SZ);
+        memcpy(macIn + WH_SHE_KEY_SZ, uid, WH_SHE_UID_SZ);
+        macIn[WH_SHE_KEY_SZ + WH_SHE_UID_SZ] = sreg;
+
+        keySz = WH_SHE_KEY_SZ;
+        ret   = wh_Server_KeystoreReadKey(
+              server,
+              WH_SHE_MAKE_KEYID(server->comm->client_id,
+                                WH_SHE_MASTER_ECU_KEY_ID),
+              NULL, tmpKey, &keySz);
+        if (ret == WH_ERROR_NOTFOUND) {
+            memset(tmpKey, 0, WH_SHE_KEY_SZ);
+            ret = 0;
+        }
+        else if (ret == 0 && keySz != WH_SHE_KEY_SZ) {
+            ret = WH_SHE_ERC_KEY_INVALID;
+        }
+
+        /* Compute the identity MAC over challenge || uid || sreg */
+        if (ret == 0) {
+            ret = wc_AesCmacGenerate_ex(server->she->sheCmac, resp.mac,
+                                        (word32*)&field, macIn, sizeof(macIn),
+                                        tmpKey, WH_SHE_KEY_SZ, NULL,
+                                        server->devId);
+        }
+
+        /* Fill the remaining response fields */
+        if (ret == 0) {
+            memcpy(resp.uid, uid, WH_SHE_UID_SZ);
+            resp.sreg = sreg;
+        }
+    }
+
+    resp.rc = _TranslateSheReturnCode(ret);
+    (void)wh_MessageShe_TranslateGetIdResponse(magic, &resp, resp_packet);
+    *out_resp_size = sizeof(resp);
+
+    wh_Utils_ForceZero(tmpKey, sizeof(tmpKey));
 
     return ret;
 }
@@ -1419,22 +1813,56 @@ static int _ReportInvalidSheState(whServerContext* server, uint16_t magic,
                                   const void* req_packet,
                                   uint16_t* out_resp_size, void* resp_packet)
 {
-    (void)req_size;
+    int ret = 0;
     (void)req_packet;
+    (void)req_size;
 
-    /* TODO does SHE specify what this error should be? */
-    /* if we haven't secure booted, only allow secure boot requests */
-    if ((server->she->sbState != WH_SHE_SB_SUCCESS &&
-         (action != WH_SHE_SECURE_BOOT_INIT &&
-          action != WH_SHE_SECURE_BOOT_UPDATE &&
-          action != WH_SHE_SECURE_BOOT_FINISH && action != WH_SHE_GET_STATUS &&
-          action != WH_SHE_SET_UID)) ||
-        (action != WH_SHE_SET_UID && server->she->uidSet == 0)) {
-        /* Create an error response based on the action */
+    if (action == WH_SHE_GET_STATUS) {
+        /* Status read is always permitted per AUTOSAR spec, even before boot
+         * or UID setup. The UID store is deliberately not consulted so a
+         * failing backend still leaves status readable. */
+    }
+    else {
+        int provisioned = _UidIsProvisioned(server);
+
+        if (provisioned < 0) {
+            /* Fail closed on a UID store error, distinct from a sequence
+             * error. */
+            ret = WH_SHE_ERC_MEMORY_FAILURE;
+        }
+        else if (action == WH_SHE_SET_UID) {
+            /* Provisioning is one-shot: reject once the UID is already set. */
+            if (provisioned != 0) {
+                ret = WH_SHE_ERC_SEQUENCE_ERROR;
+            }
+            else if ((server->she->getUidCb != NULL) &&
+                     (server->she->setUidCb == NULL)) {
+                /* A read-only UID store can never accept provisioning. */
+                ret = WH_SHE_ERC_WRITE_PROTECTED;
+            }
+        }
+        else if (provisioned == 0) {
+            /* Every remaining command needs a provisioned UID. */
+            ret = WH_SHE_ERC_SEQUENCE_ERROR;
+        }
+        else if (action != WH_SHE_SECURE_BOOT_INIT &&
+                 action != WH_SHE_SECURE_BOOT_UPDATE &&
+                 action != WH_SHE_SECURE_BOOT_FINISH &&
+                 action != WH_SHE_GET_ID &&
+                 server->she->sbState != WH_SHE_SB_SUCCESS) {
+            /* Non-boot commands are blocked until secure boot succeeds. GET_ID
+             * is exempt (the AUTOSAR spec permits it in every state), though it
+             * still requires a provisioned UID via the check above. */
+            ret = WH_SHE_ERC_SEQUENCE_ERROR;
+        }
+    }
+
+    if (ret != 0) {
+        /* State is invalid, create an error response based on the action */
         switch (action) {
             case WH_SHE_SET_UID: {
                 whMessageShe_SetUidResponse resp;
-                resp.rc = WH_SHE_ERC_SEQUENCE_ERROR;
+                resp.rc = _TranslateSheReturnCode(ret);
                 (void)wh_MessageShe_TranslateSetUidResponse(magic, &resp,
                                                             resp_packet);
                 *out_resp_size = sizeof(resp);
@@ -1442,7 +1870,7 @@ static int _ReportInvalidSheState(whServerContext* server, uint16_t magic,
             }
             case WH_SHE_SECURE_BOOT_INIT: {
                 whMessageShe_SecureBootInitResponse resp;
-                resp.rc = WH_SHE_ERC_SEQUENCE_ERROR;
+                resp.rc = _TranslateSheReturnCode(ret);
                 (void)wh_MessageShe_TranslateSecureBootInitResponse(
                     magic, &resp, resp_packet);
                 *out_resp_size = sizeof(resp);
@@ -1450,7 +1878,7 @@ static int _ReportInvalidSheState(whServerContext* server, uint16_t magic,
             }
             case WH_SHE_SECURE_BOOT_UPDATE: {
                 whMessageShe_SecureBootUpdateResponse resp;
-                resp.rc = WH_SHE_ERC_SEQUENCE_ERROR;
+                resp.rc = _TranslateSheReturnCode(ret);
                 (void)wh_MessageShe_TranslateSecureBootUpdateResponse(
                     magic, &resp, resp_packet);
                 *out_resp_size = sizeof(resp);
@@ -1458,7 +1886,7 @@ static int _ReportInvalidSheState(whServerContext* server, uint16_t magic,
             }
             case WH_SHE_SECURE_BOOT_FINISH: {
                 whMessageShe_SecureBootFinishResponse resp;
-                resp.rc = WH_SHE_ERC_SEQUENCE_ERROR;
+                resp.rc = _TranslateSheReturnCode(ret);
                 (void)wh_MessageShe_TranslateSecureBootFinishResponse(
                     magic, &resp, resp_packet);
                 *out_resp_size = sizeof(resp);
@@ -1475,7 +1903,7 @@ static int _ReportInvalidSheState(whServerContext* server, uint16_t magic,
             }
             case WH_SHE_LOAD_KEY: {
                 whMessageShe_LoadKeyResponse resp;
-                resp.rc = WH_SHE_ERC_SEQUENCE_ERROR;
+                resp.rc = _TranslateSheReturnCode(ret);
                 (void)wh_MessageShe_TranslateLoadKeyResponse(magic, &resp,
                                                              resp_packet);
                 *out_resp_size = sizeof(resp);
@@ -1483,7 +1911,7 @@ static int _ReportInvalidSheState(whServerContext* server, uint16_t magic,
             }
             case WH_SHE_LOAD_PLAIN_KEY: {
                 whMessageShe_LoadPlainKeyResponse resp;
-                resp.rc = WH_SHE_ERC_SEQUENCE_ERROR;
+                resp.rc = _TranslateSheReturnCode(ret);
                 (void)wh_MessageShe_TranslateLoadPlainKeyResponse(magic, &resp,
                                                                   resp_packet);
                 *out_resp_size = sizeof(resp);
@@ -1491,7 +1919,7 @@ static int _ReportInvalidSheState(whServerContext* server, uint16_t magic,
             }
             case WH_SHE_EXPORT_RAM_KEY: {
                 whMessageShe_ExportRamKeyResponse resp;
-                resp.rc = WH_SHE_ERC_SEQUENCE_ERROR;
+                resp.rc = _TranslateSheReturnCode(ret);
                 (void)wh_MessageShe_TranslateExportRamKeyResponse(magic, &resp,
                                                                   resp_packet);
                 *out_resp_size = sizeof(resp);
@@ -1499,7 +1927,7 @@ static int _ReportInvalidSheState(whServerContext* server, uint16_t magic,
             }
             case WH_SHE_INIT_RND: {
                 whMessageShe_InitRngResponse resp;
-                resp.rc = WH_SHE_ERC_SEQUENCE_ERROR;
+                resp.rc = _TranslateSheReturnCode(ret);
                 (void)wh_MessageShe_TranslateInitRngResponse(magic, &resp,
                                                              resp_packet);
                 *out_resp_size = sizeof(resp);
@@ -1507,7 +1935,7 @@ static int _ReportInvalidSheState(whServerContext* server, uint16_t magic,
             }
             case WH_SHE_RND: {
                 whMessageShe_RndResponse resp;
-                resp.rc = WH_SHE_ERC_SEQUENCE_ERROR;
+                resp.rc = _TranslateSheReturnCode(ret);
                 (void)wh_MessageShe_TranslateRndResponse(magic, &resp,
                                                          resp_packet);
                 *out_resp_size = sizeof(resp);
@@ -1515,7 +1943,7 @@ static int _ReportInvalidSheState(whServerContext* server, uint16_t magic,
             }
             case WH_SHE_EXTEND_SEED: {
                 whMessageShe_ExtendSeedResponse resp;
-                resp.rc = WH_SHE_ERC_SEQUENCE_ERROR;
+                resp.rc = _TranslateSheReturnCode(ret);
                 (void)wh_MessageShe_TranslateExtendSeedResponse(magic, &resp,
                                                                 resp_packet);
                 *out_resp_size = sizeof(resp);
@@ -1523,7 +1951,7 @@ static int _ReportInvalidSheState(whServerContext* server, uint16_t magic,
             }
             case WH_SHE_ENC_ECB: {
                 whMessageShe_EncEcbResponse resp;
-                resp.rc = WH_SHE_ERC_SEQUENCE_ERROR;
+                resp.rc = _TranslateSheReturnCode(ret);
                 (void)wh_MessageShe_TranslateEncEcbResponse(magic, &resp,
                                                             resp_packet);
                 *out_resp_size = sizeof(resp);
@@ -1531,7 +1959,7 @@ static int _ReportInvalidSheState(whServerContext* server, uint16_t magic,
             }
             case WH_SHE_ENC_CBC: {
                 whMessageShe_EncCbcResponse resp;
-                resp.rc = WH_SHE_ERC_SEQUENCE_ERROR;
+                resp.rc = _TranslateSheReturnCode(ret);
                 (void)wh_MessageShe_TranslateEncCbcResponse(magic, &resp,
                                                             resp_packet);
                 *out_resp_size = sizeof(resp);
@@ -1539,7 +1967,7 @@ static int _ReportInvalidSheState(whServerContext* server, uint16_t magic,
             }
             case WH_SHE_DEC_ECB: {
                 whMessageShe_DecEcbResponse resp;
-                resp.rc = WH_SHE_ERC_SEQUENCE_ERROR;
+                resp.rc = _TranslateSheReturnCode(ret);
                 (void)wh_MessageShe_TranslateDecEcbResponse(magic, &resp,
                                                             resp_packet);
                 *out_resp_size = sizeof(resp);
@@ -1547,7 +1975,7 @@ static int _ReportInvalidSheState(whServerContext* server, uint16_t magic,
             }
             case WH_SHE_DEC_CBC: {
                 whMessageShe_DecCbcResponse resp;
-                resp.rc = WH_SHE_ERC_SEQUENCE_ERROR;
+                resp.rc = _TranslateSheReturnCode(ret);
                 (void)wh_MessageShe_TranslateDecCbcResponse(magic, &resp,
                                                             resp_packet);
                 *out_resp_size = sizeof(resp);
@@ -1555,7 +1983,7 @@ static int _ReportInvalidSheState(whServerContext* server, uint16_t magic,
             }
             case WH_SHE_GEN_MAC: {
                 whMessageShe_GenMacResponse resp;
-                resp.rc = WH_SHE_ERC_SEQUENCE_ERROR;
+                resp.rc = _TranslateSheReturnCode(ret);
                 (void)wh_MessageShe_TranslateGenMacResponse(magic, &resp,
                                                             resp_packet);
                 *out_resp_size = sizeof(resp);
@@ -1563,17 +1991,25 @@ static int _ReportInvalidSheState(whServerContext* server, uint16_t magic,
             }
             case WH_SHE_VERIFY_MAC: {
                 whMessageShe_VerifyMacResponse resp;
-                resp.rc     = WH_SHE_ERC_SEQUENCE_ERROR;
+                resp.rc     = _TranslateSheReturnCode(ret);
                 resp.status = 1; /* Verification failed */
                 (void)wh_MessageShe_TranslateVerifyMacResponse(magic, &resp,
                                                                resp_packet);
                 *out_resp_size = sizeof(resp);
                 break;
             }
+            case WH_SHE_GET_ID: {
+                whMessageShe_GetIdResponse resp = {0};
+                resp.rc = _TranslateSheReturnCode(ret);
+                (void)wh_MessageShe_TranslateGetIdResponse(magic, &resp,
+                                                           resp_packet);
+                *out_resp_size = sizeof(resp);
+                break;
+            }
         }
-        return WH_SHE_ERC_SEQUENCE_ERROR;
     }
-    return 0;
+
+    return ret;
 }
 
 int wh_Server_HandleSheRequest(whServerContext* server, uint16_t magic,
@@ -1588,10 +2024,15 @@ int wh_Server_HandleSheRequest(whServerContext* server, uint16_t magic,
         return WH_ERROR_BADARGS;
     }
 
+    /* Use out_resp_size as the indicator of whether a response was generated 
+     * regardless of the value returned by the handler. Non-zero value indicates 
+     * a response was generated.*/
+    *out_resp_size = 0;
+
     ret = _ReportInvalidSheState(server, magic, action, req_size, req_packet,
                                  out_resp_size, resp_packet);
     if (ret != 0) {
-        return ret;
+        return (*out_resp_size > 0) ? 0 : ret;
     }
 
     switch (action) {
@@ -1715,6 +2156,14 @@ int wh_Server_HandleSheRequest(whServerContext* server, uint16_t magic,
                 (void)WH_SERVER_NVM_UNLOCK(server);
             } /* WH_SERVER_NVM_LOCK() */
             break;
+        case WH_SHE_GET_ID:
+            ret = WH_SERVER_NVM_LOCK(server);
+            if (ret == WH_ERROR_OK) {
+                ret = _GetId(server, magic, req_size, req_packet, out_resp_size,
+                             resp_packet);
+                (void)WH_SERVER_NVM_UNLOCK(server);
+            } /* WH_SERVER_NVM_LOCK() */
+            break;
         default:
             ret = WH_ERROR_BADARGS;
             break;
@@ -1733,7 +2182,23 @@ int wh_Server_HandleSheRequest(whServerContext* server, uint16_t magic,
         server->she->cmacKeyFound   = 0;
     }
 
-    return ret;
+    return (*out_resp_size > 0) ? 0 : ret;
+}
+
+int wh_Server_SheSetUidCb(whServerContext* server, whServerSheGetUidCb getCb,
+                          whServerSheSetUidCb setCb, void* ctx)
+{
+    /* No NULL check on the callbacks, since both are optional and always NULL
+     * checked before they are called */
+    if ((server == NULL) || (server->she == NULL)) {
+        return WH_ERROR_BADARGS;
+    }
+
+    server->she->getUidCb = getCb;
+    server->she->setUidCb = setCb;
+    server->she->uidCtx   = ctx;
+
+    return WH_ERROR_OK;
 }
 
 #endif /* WOLFHSM_CFG_SHE_EXTENSION */

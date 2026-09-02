@@ -34,6 +34,11 @@
 #include "wolfhsm/wh_server.h"
 #include "wolfhsm/wh_server_nvm.h"
 
+#if !defined(WOLFHSM_CFG_NO_CRYPTO) && \
+    (defined(WOLFSSL_HAVE_LMS) || defined(WOLFSSL_HAVE_XMSS))
+#include "wolfhsm/wh_crypto.h"
+#endif
+
 /* Handle NVM read, do access checking and clamping */
 static int _HandleNvmRead(whServerContext* server, uint8_t* out_data,
                           whNvmSize offset, whNvmSize len, whNvmSize* out_len,
@@ -58,8 +63,8 @@ static int _HandleNvmRead(whServerContext* server, uint8_t* out_data,
     if (offset >= meta.len)
         return WH_ERROR_BADARGS;
 
-    /* Clamp length to object size */
-    if ((offset + len) > meta.len) {
+    /* Clamp length to object size, use overflow-safe comparison */
+    if (len > meta.len - offset) {
         len = meta.len - offset;
     }
 
@@ -246,13 +251,24 @@ int wh_Server_HandleNvmRequest(whServerContext* server,
                 meta.len = req.len;
                 memcpy(meta.label, req.label, sizeof(meta.label));
 
-                rc = WH_SERVER_NVM_LOCK(server);
+                rc = WH_ERROR_OK;
+#if !defined(WOLFHSM_CFG_NO_CRYPTO) && \
+    (defined(WOLFSSL_HAVE_LMS) || defined(WOLFSSL_HAVE_XMSS))
+                /* Block direct NVM import of stateful (LMS/XMSS) private key
+                 * state; only on-HSM keygen may create such objects. */
+                if (wh_Crypto_IsStatefulSigPrivBlob(data, (uint16_t)req.len)) {
+                    rc = WH_ERROR_ACCESS;
+                }
+#endif
                 if (rc == WH_ERROR_OK) {
-                    rc = wh_Nvm_AddObjectChecked(server->nvm, &meta, req.len,
-                                                 data);
+                    rc = WH_SERVER_NVM_LOCK(server);
+                    if (rc == WH_ERROR_OK) {
+                        rc = wh_Nvm_AddObjectChecked(server->nvm, &meta,
+                                                     req.len, data);
 
-                    (void)WH_SERVER_NVM_UNLOCK(server);
-                } /* WH_SERVER_NVM_LOCK() */
+                        (void)WH_SERVER_NVM_UNLOCK(server);
+                    } /* WH_SERVER_NVM_LOCK() */
+                }
                 resp.rc = rc;
             }
         }
@@ -340,6 +356,8 @@ int wh_Server_HandleNvmRequest(whServerContext* server,
         whMessageNvm_SimpleResponse resp = {0};
         void* metadata = NULL;
         void* data = NULL;
+        int metadata_dma_pre_ok = 0;
+        int data_dma_pre_ok = 0;
 
         if (req_size != sizeof(req)) {
             /* Request is malformed */
@@ -354,32 +372,58 @@ int wh_Server_HandleNvmRequest(whServerContext* server,
             resp.rc = wh_Server_DmaProcessClientAddress(
                 server, req.metadata_hostaddr, &metadata, sizeof(whNvmMetadata),
                 WH_DMA_OPER_CLIENT_READ_PRE, (whServerDmaFlags){0});
+            if (resp.rc == 0) {
+                metadata_dma_pre_ok = 1;
+            }
         }
         if (resp.rc == 0) {
             resp.rc = wh_Server_DmaProcessClientAddress(
                 server, req.data_hostaddr, &data, req.data_len,
                 WH_DMA_OPER_CLIENT_READ_PRE, (whServerDmaFlags){0});
+            if (resp.rc == 0) {
+                data_dma_pre_ok = 1;
+            }
         }
         if (resp.rc == 0) {
-            rc = WH_SERVER_NVM_LOCK(server);
-            if (rc == WH_ERROR_OK) {
-                /* Process the AddObject action */
-                rc = wh_Nvm_AddObjectChecked(
-                    server->nvm, (whNvmMetadata*)metadata, req.data_len,
-                    (const uint8_t*)data);
+            /* A permit-all DMA config passes a zero metadata address through
+             * untouched, so reject it before it reaches the NVM layer. */
+            if (metadata == NULL) {
+                resp.rc = WH_ERROR_BADARGS;
+            }
+        }
+        if (resp.rc == 0) {
+#if !defined(WOLFHSM_CFG_NO_CRYPTO) && \
+    (defined(WOLFSSL_HAVE_LMS) || defined(WOLFSSL_HAVE_XMSS))
+            /* Block direct NVM import of stateful (LMS/XMSS) private key state;
+             * only on-HSM keygen may create such objects. */
+            if (wh_Crypto_IsStatefulSigPrivBlob((const uint8_t*)data,
+                                            (uint16_t)req.data_len)) {
+                resp.rc = WH_ERROR_ACCESS;
+            }
+            else
+#endif
+            {
+                rc = WH_SERVER_NVM_LOCK(server);
+                if (rc == WH_ERROR_OK) {
+                    /* Process the AddObject action */
+                    rc = wh_Nvm_AddObjectChecked(
+                        server->nvm, (whNvmMetadata*)metadata, req.data_len,
+                        (const uint8_t*)data);
 
-                (void)WH_SERVER_NVM_UNLOCK(server);
-            } /* WH_SERVER_NVM_LOCK() */
-            resp.rc = rc;
+                    (void)WH_SERVER_NVM_UNLOCK(server);
+                } /* WH_SERVER_NVM_LOCK() */
+                resp.rc = rc;
+            }
         }
-        if (resp.rc == 0) {
-            /* perform platform-specific host address processing */
-            resp.rc = wh_Server_DmaProcessClientAddress(
+        /* Always call POST for successful PREs, regardless of operation
+         * result */
+        if (metadata_dma_pre_ok) {
+            (void)wh_Server_DmaProcessClientAddress(
                 server, req.metadata_hostaddr, &metadata, sizeof(whNvmMetadata),
                 WH_DMA_OPER_CLIENT_READ_POST, (whServerDmaFlags){0});
         }
-        if (resp.rc == 0) {
-            resp.rc = wh_Server_DmaProcessClientAddress(
+        if (data_dma_pre_ok) {
+            (void)wh_Server_DmaProcessClientAddress(
                 server, req.data_hostaddr, &data, req.data_len,
                 WH_DMA_OPER_CLIENT_READ_POST, (whServerDmaFlags){0});
         }
@@ -396,6 +440,7 @@ int wh_Server_HandleNvmRequest(whServerContext* server,
         whNvmMetadata               meta = {0};
         whNvmSize                   read_len = 0;
         void*                       data = NULL;
+        int                         data_dma_pre_ok = 0;
 
         if (req_size != sizeof(req)) {
             /* Request is malformed */
@@ -418,8 +463,9 @@ int wh_Server_HandleNvmRequest(whServerContext* server,
 
                 if (rc == 0) {
                     read_len = req.data_len;
-                    /* Clamp length to object size */
-                    if ((req.offset + read_len) > meta.len) {
+                    /* Clamp length to object size, use overflow-safe
+                     * comparison */
+                    if (read_len > meta.len - req.offset) {
                         read_len = meta.len - req.offset;
                     }
                 }
@@ -431,15 +477,19 @@ int wh_Server_HandleNvmRequest(whServerContext* server,
                     rc = wh_Server_DmaProcessClientAddress(
                         server, req.data_hostaddr, &data, req.data_len,
                         WH_DMA_OPER_CLIENT_WRITE_PRE, (whServerDmaFlags){0});
+                    if (rc == 0) {
+                        data_dma_pre_ok = 1;
+                    }
                 }
                 if (rc == 0) {
                     /* Process the Read action */
                     rc = wh_Nvm_ReadChecked(server->nvm, req.id, req.offset,
                                             read_len, (uint8_t*)data);
                 }
-                if (rc == 0) {
-                    /* perform platform-specific host address processing */
-                    rc = wh_Server_DmaProcessClientAddress(
+                /* Always call POST for successful PRE, regardless of read
+                 * result */
+                if (data_dma_pre_ok) {
+                    (void)wh_Server_DmaProcessClientAddress(
                         server, req.data_hostaddr, &data, req.data_len,
                         WH_DMA_OPER_CLIENT_WRITE_POST, (whServerDmaFlags){0});
                 }

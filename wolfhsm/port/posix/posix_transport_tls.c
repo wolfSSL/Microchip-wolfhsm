@@ -33,6 +33,11 @@
 #include <poll.h>
 
 
+/* Compile-time check: TLS recv functions pass PTTLS_PACKET_MAX_SIZE to
+ * wolfSSL_read, and callers provide WH_COMM_MTU-sized buffers. These must
+ * be equal to prevent buffer overflow. */
+typedef char pttls_size_check[(PTTLS_PACKET_MAX_SIZE == WH_COMM_MTU) ? 1 : -1];
+
 #ifndef WOLFHSM_CFG_NO_CRYPTO
 
 /* returns 1 (true) if the error passed in is a notice for non blocking
@@ -43,9 +48,12 @@ static int NonBlockingError(int err)
            (err == WOLFSSL_ERROR_WANT_WRITE);
 }
 
-/* Load certificates and keys from config structure into SSL context */
+/* Load certificates and keys from config structure into SSL context.
+ * is_server indicates the SSL context is for a server endpoint, which
+ * affects how peer verification is enforced. */
 static int LoadTlsCertificates(WOLFSSL_CTX*                   ssl_ctx,
-                               const posixTransportTlsConfig* cfg)
+                               const posixTransportTlsConfig* cfg,
+                               bool                           is_server)
 {
     int rc;
 
@@ -80,9 +88,18 @@ static int LoadTlsCertificates(WOLFSSL_CTX*                   ssl_ctx,
         }
     }
 
-    /* Set verification mode */
+    /* Set verification mode. For a server, WOLFSSL_VERIFY_PEER alone causes
+     * wolfSSL to request a client certificate but still accept the handshake
+     * if the client presents none, so OR in WOLFSSL_VERIFY_FAIL_IF_NO_PEER_CERT
+     * to require mutual authentication when peer verification is enabled. */
     if (cfg->disable_peer_verification) {
         wolfSSL_CTX_set_verify(ssl_ctx, WOLFSSL_VERIFY_NONE, NULL);
+    }
+    else if (is_server) {
+        wolfSSL_CTX_set_verify(ssl_ctx,
+                               WOLFSSL_VERIFY_PEER |
+                                   WOLFSSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+                               NULL);
     }
     else {
         wolfSSL_CTX_set_verify(ssl_ctx, WOLFSSL_VERIFY_PEER, NULL);
@@ -130,7 +147,7 @@ int posixTransportTls_InitConnect(void* context, const void* config,
     wolfSSL_CTX_SetDevId(ctx->ssl_ctx, INVALID_DEVID);
 
     /* Load certificates from config structure */
-    rc = LoadTlsCertificates(ctx->ssl_ctx, cfg);
+    rc = LoadTlsCertificates(ctx->ssl_ctx, cfg, false /* is_server */);
     if (rc != WH_ERROR_OK) {
         wolfSSL_CTX_free(ctx->ssl_ctx);
         ctx->ssl_ctx = NULL;
@@ -198,11 +215,12 @@ int posixTransportTls_SendRequest(void* context, uint16_t size,
         if (ctx->ssl == NULL) {
             int fd;
 
-            if (posixTransportTcp_GetConnectFd(
-                    (void*)&ctx->tcpCtx, &fd) != WH_ERROR_OK) {
+            if (posixTransportTcp_GetConnectFd((void*)&ctx->tcpCtx, &fd) !=
+                WH_ERROR_OK) {
                 return WH_ERROR_NOTREADY;
             }
-            ctx->connect_fd_p1 = fd + 1; /* follow +1 convetions, 0 is invalid */
+            ctx->connect_fd_p1 =
+                fd + 1; /* follow +1 convetions, 0 is invalid */
 
             ctx->ssl = wolfSSL_new(ctx->ssl_ctx);
             if (!ctx->ssl) {
@@ -238,6 +256,7 @@ int posixTransportTls_SendRequest(void* context, uint16_t size,
 
                     /* Close the failed socket fd and set state for retry */
                     if (ctx->tcpCtx.connect_fd_p1 != 0) {
+                        close(ctx->tcpCtx.connect_fd_p1 - 1);
                         ctx->tcpCtx.connect_fd_p1 = 0;
                     }
                     ctx->connect_fd_p1 = 0;
@@ -388,6 +407,7 @@ int posixTransportTls_InitListen(void* context, const void* config,
     ctx->ssl_ctx = wolfSSL_CTX_new(wolfSSLv23_server_method());
 #endif
     if (!ctx->ssl_ctx) {
+        posixTransportTcp_CleanupListen(&ctx->tcpCtx);
         return WH_ERROR_ABORTED;
     }
 
@@ -395,10 +415,11 @@ int posixTransportTls_InitListen(void* context, const void* config,
     wolfSSL_CTX_SetDevId(ctx->ssl_ctx, INVALID_DEVID);
 
     /* Load certificates from config structure */
-    rc = LoadTlsCertificates(ctx->ssl_ctx, cfg);
+    rc = LoadTlsCertificates(ctx->ssl_ctx, cfg, true /* is_server */);
     if (rc != WH_ERROR_OK) {
         wolfSSL_CTX_free(ctx->ssl_ctx);
         ctx->ssl_ctx = NULL;
+        posixTransportTcp_CleanupListen(&ctx->tcpCtx);
         return rc;
     }
 
@@ -470,12 +491,16 @@ int posixTransportTls_RecvRequest(void* context, uint16_t* out_size, void* data)
 
         /* Make accepted socket non-blocking */
         if (fcntl(ctx->accept_fd_p1 - 1, F_SETFL, O_NONBLOCK) != 0) {
+            close(ctx->accept_fd_p1 - 1);
+            ctx->accept_fd_p1 = 0;
             return WH_ERROR_ABORTED;
         }
 
         /* Create SSL object for this connection */
         ctx->ssl = wolfSSL_new(ctx->ssl_ctx);
         if (!ctx->ssl) {
+            close(ctx->accept_fd_p1 - 1);
+            ctx->accept_fd_p1 = 0;
             return WH_ERROR_ABORTED;
         }
 
@@ -484,6 +509,8 @@ int posixTransportTls_RecvRequest(void* context, uint16_t* out_size, void* data)
         if (rc != WOLFSSL_SUCCESS) {
             wolfSSL_free(ctx->ssl);
             ctx->ssl = NULL;
+            close(ctx->accept_fd_p1 - 1);
+            ctx->accept_fd_p1 = 0;
             return WH_ERROR_ABORTED;
         }
 
@@ -497,6 +524,8 @@ int posixTransportTls_RecvRequest(void* context, uint16_t* out_size, void* data)
             }
             wolfSSL_free(ctx->ssl);
             ctx->ssl = NULL;
+            close(ctx->accept_fd_p1 - 1);
+            ctx->accept_fd_p1 = 0;
             return WH_ERROR_ABORTED;
         }
 

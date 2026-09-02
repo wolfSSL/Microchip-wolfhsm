@@ -30,9 +30,11 @@
 
 #include "wolfhsm/wh_settings.h"
 
+/* Note: pthread_barrier_t is not available on macOS, so skip this test */
 #if defined(WOLFHSM_CFG_THREADSAFE) && defined(WOLFHSM_CFG_TEST_POSIX) &&     \
     defined(WOLFHSM_CFG_GLOBAL_KEYS) && defined(WOLFHSM_CFG_ENABLE_CLIENT) && \
-    defined(WOLFHSM_CFG_ENABLE_SERVER) && !defined(WOLFHSM_CFG_NO_CRYPTO)
+    defined(WOLFHSM_CFG_ENABLE_SERVER) && !defined(WOLFHSM_CFG_NO_CRYPTO) &&  \
+    !defined(__APPLE__)
 
 #include <stdint.h>
 #include <stdio.h>
@@ -618,7 +620,8 @@ static int initClientServerPair(StressTestContext* ctx, int pairIndex)
     pair->clientCommConfig.transport_cb      = &clientTransportCb;
     pair->clientCommConfig.transport_context = &pair->clientTransportCtx;
     pair->clientCommConfig.transport_config  = &pair->tmConfig;
-    pair->clientCommConfig.client_id         = (uint16_t)(100 + pairIndex);
+    /* client_id must fit in WH_CLIENT_ID_MAX (4-bit USER field) */
+    pair->clientCommConfig.client_id = (uint8_t)(1 + pairIndex);
 
     /* Configure client */
     pair->clientConfig.comm = &pair->clientCommConfig;
@@ -632,11 +635,8 @@ static int initClientServerPair(StressTestContext* ctx, int pairIndex)
     pair->serverCommConfig.transport_config  = &pair->tmConfig;
     pair->serverCommConfig.server_id         = (uint16_t)(200 + pairIndex);
 
-    /* Configure crypto context */
-    pair->cryptoCtx.devId = INVALID_DEVID;
-
     /* Initialize RNG for this server */
-    rc = wc_InitRng_ex(pair->cryptoCtx.rng, NULL, pair->cryptoCtx.devId);
+    rc = wc_InitRng_ex(pair->cryptoCtx.rng, NULL, INVALID_DEVID);
     if (rc != 0) {
         WH_ERROR_PRINT("Failed to init RNG for pair %d: %d\n", pairIndex, rc);
         return rc;
@@ -2022,19 +2022,8 @@ static int validatePhaseResult(StressTestContext* ctx, ContentionPhase phase,
 
     switch (phase) {
         case PHASE_COUNTER_CONCURRENT_INCREMENT: {
-            /* Validate counter value matches expected increments
-             * Expected: number of successful increments
-             * Count ROLE_OP_A threads (all 4 in this phase) */
-            uint32_t counter  = 0;
-            int      opACount = 0;
-            int      i;
-
-            /* Count how many threads were doing increments (ROLE_OP_A) */
-            for (i = 0; i < NUM_CLIENTS; i++) {
-                if (ctx->clientRoles[i] == ROLE_OP_A) {
-                    opACount++;
-                }
-            }
+            /* Validate counter value matches expected increments */
+            uint32_t counter = 0;
 
             /* Read final counter value using client 0 */
             rc = doCounterRead(&ctx->pairs[0].client, HOT_COUNTER_ID, &counter);
